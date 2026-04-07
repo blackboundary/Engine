@@ -8,7 +8,7 @@ CXXFLAGS = -std=c++11 -Wall -I src/include
 LDFLAGS = -L src/lib -lSDL3
 
 # Makefile settings - Can be customized.
-APPNAME = planet-renderer
+APPNAME = planet_renderer
 EXT = .cpp
 SRCDIR = /dev/planet-renderer
 OBJDIR = obj
@@ -42,20 +42,24 @@ $(APPNAME): $(OBJ)
 # Includes all .h files
 -include $(DEP)
 
+# Create obj directory if it doesn't exist
+$(OBJDIR):
+	mkdir -p $(OBJDIR)
+
 # Building rule for .o files and its .c/.cpp in combination with all .h
-$(OBJDIR)/%.o: $(SRCDIR)/%$(EXT)
+$(OBJDIR)/%.o: $(SRCDIR)/%$(EXT) | $(OBJDIR)
 	$(CC) $(CXXFLAGS) -o $@ -c $<
 
 ################### Cleaning rules for Unix-based OS ###################
 # Cleans complete project
 .PHONY: clean
 clean:
-	$(RM) $(DELOBJ) $(DEP) $(APPNAME)
+	$(RM) -f $(DELOBJ) $(DEP) $(APPNAME) $(APPNAME)$(EXE)
 
 # Cleans only all files with the extension .d
 .PHONY: cleandep
 cleandep:
-	$(RM) $(DEP)
+	$(RM) -f $(DEP)
 
 #################### Cleaning rules for Windows OS #####################
 # Cleans complete project
