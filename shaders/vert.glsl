@@ -8,11 +8,12 @@
 //                        on the CPU.
 //
 // UNIFORM
-//   mvp (set 1, binding 0) — the combined Model-View-Projection matrix,
+//   mvp (set = 1, binding = 0) — the combined Model-View-Projection matrix,
 //                            pushed each frame from the CPU via
 //                            SDL_PushGPUVertexUniformData().
 //                            Set 1 is required for vertex-stage uniforms
 //                            in SDL3's SPIR-V binding convention.
+//  params (set = 1, binding = 0) — additional parameters passed from the CPU.
 //
 // PROCESSING
 //   1. normalize(inPos) projects the cube vertex onto a unit sphere.
@@ -34,14 +35,15 @@ layout(location = 0) in vec3 inPos;
 
 layout(set = 1, binding = 0) uniform UBO {
     mat4 mvp;
+    vec4 params;  // params.x = PLANET_RADIUS
 };
 
 layout(location = 0) out vec3 fragNormal;
 
 void main()
 {
-    float RADIUS = 50.0;
-    vec3 sphere = normalize(inPos) * RADIUS;
-    fragNormal = sphere;
+    float radius = params.x;
+    vec3 sphere = normalize(inPos) * radius;
+    fragNormal = normalize(inPos);
     gl_Position = mvp * vec4(sphere, 1.0);
 }

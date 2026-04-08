@@ -70,6 +70,7 @@ Vec3 cameraPos = {0, 0, 100.f};
 struct CameraUBO
 {
     float mvp[16];
+    float params[4];  // params[0] = PLANET_RADIUS, rest unused (std140 padding)
 };
 
 // buildMVP — constructs the Model-View-Projection matrix (column-major).
@@ -105,7 +106,7 @@ void buildMVP(float* m, float aspect)
     float fov = 45.0f * 3.14159265f / 180.0f;
     float f = 1.0f / tanf(fov * 0.5f);
     float near = 0.1f;
-    float far = 100.0f;
+    float far = 1000.0f; // Must be > cameraPos.z to encompass the whole scene
 
     float proj[16]{};
     proj[0]  = f / aspect;
@@ -149,7 +150,8 @@ void buildMVP(float* m, float aspect)
 
 const int GRID = 16;
 const int MAX_LEVEL = 6;
-const float SPLIT_DISTANCE = 1.5f;
+const float PLANET_RADIUS = 50.0f;
+const float SPLIT_DISTANCE = PLANET_RADIUS * 1.5f;
 
 // ======================================================
 // GPU globals
@@ -482,7 +484,10 @@ Vec3 chunkCenter(Chunk* c)
     float u = (c->u0 + c->u1) * 0.5f;
     float v = (c->v0 + c->v1) * 0.5f;
 
-    return faceToCube(c->face, u, v);
+    Vec3 p = faceToCube(c->face, u, v);
+    float len = length(p);
+    // Scale from unit-cube surface to planet radius (matches shader RADIUS)
+    return {p.x / len * PLANET_RADIUS, p.y / len * PLANET_RADIUS, p.z / len * PLANET_RADIUS};
 }
 
 bool shouldSplit(Chunk* c)
@@ -651,6 +656,10 @@ void drawPlanet(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, float aspect
 
     CameraUBO ubo;
     buildMVP(ubo.mvp, aspect);
+    ubo.params[0] = PLANET_RADIUS;
+    ubo.params[1] = 0.0f;
+    ubo.params[2] = 0.0f;
+    ubo.params[3] = 0.0f;
     SDL_PushGPUVertexUniformData(cmd, 0, &ubo, sizeof(ubo));
 
     for (auto r : roots)
@@ -922,7 +931,7 @@ int main(int argc, char** argv)
                     {
                         cameraPos.z += 1.0f;
                     }
-                                        
+
                 }
             }
             
