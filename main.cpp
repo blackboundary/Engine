@@ -1,5 +1,37 @@
-#include <SDL3/SDL.h>
-#include <SDL3/SDL_gpu.h>
+// ============================================================================
+// Planet Renderer — LOD Sphere via Cube-Mapped Quadtree
+// ============================================================================
+//
+// OVERVIEW
+// --------
+// This program renders a sphere ("planet") using SDL3's GPU API (Vulkan-like).
+// The sphere is built from a cube whose six faces are each subdivided into a
+// grid of triangles, then projected onto a unit sphere (cube-sphere mapping).
+//
+// Level-of-Detail (LOD) is handled by a per-face quadtree.  Each face starts
+// as a single "chunk" covering UV range [-1,1]×[-1,1].  Chunks close to the
+// camera are recursively split into 4 children (higher detail); chunks that
+// move far enough away are merged back (lower detail).
+//
+// KEY CONCEPTS FOR SELF-STUDY
+// --------------------------
+// 1. Cube-sphere mapping  — faceToCube() + normalize in the vertex shader.
+// 2. Quadtree LOD          — split()/merge()/update() form the adaptive tree.
+// 3. SDL3 GPU pipeline     — a Vulkan-style explicit API: devices, command
+//                            buffers, render passes, transfer buffers, etc.
+// 4. Push-style uniforms   — the MVP matrix is pushed per-frame via
+//                            SDL_PushGPUVertexUniformData (no persistent UBO).
+// 5. SPIR-V shaders        — compiled from GLSL (vert.glsl / frag.glsl).
+//
+// CONTROLS
+// --------
+//   0  — filled rendering
+//   1  — wireframe rendering (useful for inspecting quadtree subdivision)
+//
+// ============================================================================
+
+#include <SDL3/SDL.h>       // Core SDL3: window, events, init
+#include <SDL3/SDL_gpu.h>   // SDL3 GPU API: device, pipelines, buffers, passes
 #include <vector>
 #include <cmath>
 #include <fstream>
@@ -8,8 +40,10 @@
 #include <cstdint>
 
 // ======================================================
-// Math
+// Math helpers
 // ======================================================
+// Minimal 3D vector used for camera position and distance calculations.
+// Full matrix math is done in buildMVP() with raw float[16] arrays.
 
 struct Vec3 { float x, y, z; };
 
@@ -23,23 +57,92 @@ float length(Vec3 v)
 // ======================================================
 // Camera
 // ======================================================
+//
+// The camera sits on the +Z axis looking towards the origin where the unit
+// sphere is centered.  cameraPos.z = 3 places it far enough to see the whole
+// sphere with a 45° field of view.
 
 Vec3 cameraPos = {0, 0, 3};
 
+// CameraUBO matches the std140 layout expected by the vertex shader:
+//   layout(set = 1, binding = 0) uniform UBO { mat4 mvp; };
+// A single 4×4 column-major matrix.
 struct CameraUBO
 {
     float mvp[16];
 };
 
-void buildMVP(float* m)
+// buildMVP — constructs the Model-View-Projection matrix (column-major).
+//
+// The rendering pipeline transforms every vertex by:
+//   clipPos = proj * view * vertexPos
+//
+// MODEL matrix:  identity — the sphere is already at the origin.
+//
+// VIEW matrix:   a pure translation that moves the world by -cameraPos.
+//                Because the camera has no rotation (axis-aligned, looking
+//                down -Z), the view matrix is just:
+//                  | 1  0  0  tx |
+//                  | 0  1  0  ty |    where tx/ty/tz = -cameraPos
+//                  | 0  0  1  tz |
+//                  | 0  0  0   1 |
+//
+// PROJECTION:    a standard perspective projection for Vulkan/SDL-GPU
+//                clip-space conventions (depth [0,1], Y-up, right-handed).
+//                  proj[0]  = f / aspect   — horizontal scaling
+//                  proj[5]  = f            — vertical scaling   (f = 1/tan(fov/2))
+//                  proj[10] = far/(near-far)
+//                  proj[11] = -1           — perspective divide (w = -z)
+//                  proj[14] = near*far/(near-far)
+//
+// The final MVP is computed as proj * view via a triple-nested loop over
+// columns (c), rows (r), and the summation index (k).
+void buildMVP(float* m, float aspect)
 {
+    float fov = 45.0f * 3.14159265f / 180.0f;
+    float f = 1.0f / tanf(fov * 0.5f);
+    float near = 0.1f;
+    float far = 100.0f;
+
+    float proj[16]{};
+    proj[0]  = f / aspect;
+    proj[5]  = f;
+    proj[10] = far / (near - far);
+    proj[11] = -1.0f;
+    proj[14] = (near * far) / (near - far);
+
+    float tx = -cameraPos.x;
+    float ty = -cameraPos.y;
+    float tz = -cameraPos.z;
+
+    float view[16]{};
+    view[0]  = 1; view[5]  = 1; view[10] = 1; view[15] = 1;
+    view[12] = tx; view[13] = ty; view[14] = tz;
+
+    // m = proj * view  (column-major storage: m[col*4 + row])
     for (int i = 0; i < 16; i++) m[i] = 0;
-    m[0] = m[5] = m[10] = m[15] = 1;
+    for (int c = 0; c < 4; c++)
+    for (int r = 0; r < 4; r++)
+    for (int k = 0; k < 4; k++)
+        m[c * 4 + r] += proj[k * 4 + r] * view[c * 4 + k];
 }
 
 // ======================================================
 // Planet constants
 // ======================================================
+//
+// GRID         — each chunk's face is tessellated into a GRID × GRID quad
+//                grid, producing (GRID+1)² vertices and GRID² × 2 triangles.
+//                Higher values = smoother individual chunks but more triangles.
+//
+// MAX_LEVEL    — maximum quadtree depth.  At level 0 a face covers the full
+//                cube side; at level 6, a chunk covers 1/64th of that side
+//                (2^6 = 64 subdivisions per axis).
+//
+// SPLIT_DISTANCE — base threshold for LOD splitting.  A chunk at level L is
+//                  split when:
+//                    distance(chunkCenter, camera) < SPLIT_DISTANCE / (L+1)
+//                  Deeper levels require the camera to be proportionally closer.
 
 const int GRID = 16;
 const int MAX_LEVEL = 6;
@@ -48,14 +151,31 @@ const float SPLIT_DISTANCE = 1.5f;
 // ======================================================
 // GPU globals
 // ======================================================
+//
+// SDL3's GPU API is explicit (similar to Vulkan).  We hold:
+//   device        — the GPU context that owns all resources.
+//   fillPipeline  — graphics pipeline configured with FILLMODE_FILL.
+//   wirePipeline  — same pipeline but with FILLMODE_LINE (wireframe).
+//   pipeline      — pointer to whichever of the above is currently active.
+//   depthTexture  — off-screen D32_FLOAT texture used for depth testing.
 
 SDL_GPUDevice* device = nullptr;
+SDL_GPUGraphicsPipeline* fillPipeline = nullptr;
+SDL_GPUGraphicsPipeline* wirePipeline = nullptr;
 SDL_GPUGraphicsPipeline* pipeline = nullptr;
 SDL_GPUBuffer* cameraBuffer = nullptr;
+SDL_GPUTexture* depthTexture = nullptr;
 
 // ======================================================
 // Mesh
 // ======================================================
+//
+// Each chunk owns a Mesh.  A Mesh holds CPU-side vertex/index data plus
+// handles to GPU-side buffers (VBO/IBO) that the render pass reads from.
+//
+// Vertex layout: just a 3-component position (float3).  The vertex shader
+// normalizes this onto the unit sphere and uses it as the surface normal
+// for lighting.
 
 struct Vertex
 {
@@ -64,54 +184,87 @@ struct Vertex
 
 struct Mesh
 {
-    std::vector<Vertex> vertices;
-    std::vector<uint32_t> indices;
+    std::vector<Vertex> vertices;   // CPU copy of vertex positions
+    std::vector<uint32_t> indices;  // CPU copy of triangle indices
 
-    SDL_GPUBuffer* vbo = nullptr;
-    SDL_GPUBuffer* ibo = nullptr;
+    SDL_GPUBuffer* vbo = nullptr;   // GPU vertex buffer
+    SDL_GPUBuffer* ibo = nullptr;   // GPU index buffer
 };
 
 // ======================================================
 // Cube Faces
 // ======================================================
+//
+// A cube-sphere starts as an axis-aligned cube with 6 faces.  Each face is
+// parameterized by (u, v) ∈ [-1, 1]².  faceToCube() maps a (face, u, v)
+// triple to a point on the surface of the cube.
+//
+// Later, the vertex shader normalizes this cube point to place it on the
+// unit sphere:  spherePos = normalize(cubePos).  This "cube-sphere" mapping
+// gives less distortion at the poles than latitude/longitude grids.
+//
+// Face winding is arranged so that, when normalized, surface normals point
+// outward.  The sign flips on u or v in each case keep the winding
+// consistent across all 6 faces.
 
 enum Face
 {
-    POS_X, NEG_X,
-    POS_Y, NEG_Y,
-    POS_Z, NEG_Z
+    POS_X, NEG_X,   // ±X cube faces
+    POS_Y, NEG_Y,   // ±Y cube faces
+    POS_Z, NEG_Z    // ±Z cube faces
 };
 
+// Given a face and parametric coordinates (u,v) in [-1,1], return the
+// corresponding 3D position on that face of a unit cube.
 Vec3 faceToCube(Face face, float u, float v)
 {
     switch (face)
     {
-        case POS_X: return { 1, v, -u };
-        case NEG_X: return { -1, v, u };
+        case POS_X: return { 1, v, -u };   // +X face: x=1,  yz vary
+        case NEG_X: return { -1, v, u };    // -X face: x=-1, yz vary
 
-        case POS_Y: return { u, 1, -v };
-        case NEG_Y: return { u, -1, v };
+        case POS_Y: return { u, 1, -v };    // +Y face: y=1,  xz vary
+        case NEG_Y: return { u, -1, v };    // -Y face: y=-1, xz vary
 
-        case POS_Z: return { u, v, 1 };
-        case NEG_Z: return { -u, v, -1 };
+        case POS_Z: return { u, v, 1 };     // +Z face: z=1,  xy vary
+        case NEG_Z: return { -u, v, -1 };   // -Z face: z=-1, xy vary
     }
     return {0, 0, 0};
 }
 
 // ======================================================
-// Chunk
+// Chunk  (Quadtree node)
 // ======================================================
+//
+// Each Chunk represents a rectangular region [u0,u1]×[v0,v1] on one cube
+// face.  It is a node in a quadtree:
+//
+//   - isLeaf == true  → this chunk is rendered directly using its own mesh.
+//   - isLeaf == false → this chunk has been subdivided; only its 4 children
+//                       are rendered.
+//
+// Children layout when split at midpoint (um, vm):
+//
+//      v1 ┌──────┬──────┐
+//         │  [2] │  [3] │
+//      vm ├──────┼──────┤
+//         │  [0] │  [1] │
+//      v0 └──────┴──────┘
+//         u0     um     u1
+//
+// 'level' tracks tree depth (0 = root face, up to MAX_LEVEL).
 
 struct Chunk
 {
-    float u0, v0, u1, v1;
-    int level;
-    Face face;
+    float u0, v0, u1, v1;   // UV bounds on the cube face
+    int level;               // quadtree depth (0 = root)
+    Face face;               // which cube face this chunk belongs to
 
-    bool isLeaf = true;
-    Chunk* children[4]{};
+    bool isLeaf = true;      // true if this node has no children
+    Chunk* children[4]{};    // child pointers (null when leaf)
 
-    Mesh mesh;
+    Mesh mesh;               // geometry for this chunk (valid even if not leaf,
+                             // but only drawn when isLeaf)
 
     Chunk() = default;
 
@@ -128,6 +281,22 @@ struct Chunk
 // ======================================================
 // Mesh generation
 // ======================================================
+//
+// generateMesh() creates a (GRID+1)×(GRID+1) grid of vertices for a chunk,
+// then builds GRID×GRID×2 triangles (two per quad cell).
+//
+// Vertices are computed by linearly interpolating (u,v) across the chunk's
+// UV bounds [u0,u1]×[v0,v1], then mapping to 3D via faceToCube().  Note
+// that the resulting positions are on the *cube* surface, not yet on the
+// sphere — the vertex shader normalizes them to the unit sphere.
+//
+// Index winding uses two triangles per quad:
+//
+//   i ---- i+1           Triangle 1: (i, i+1, i+GRID+1)
+//   |    /  |            Triangle 2: (i+1, i+GRID+2, i+GRID+1)
+//   |   /   |
+//   i+G+1--i+G+2         (G = GRID)
+//
 
 Mesh generateMesh(Chunk* c)
 {
@@ -167,6 +336,18 @@ Mesh generateMesh(Chunk* c)
 // ======================================================
 // GPU Upload
 // ======================================================
+//
+// uploadMesh() transfers CPU-side vertex and index data to GPU-accessible
+// buffers.  SDL3's GPU API requires an explicit upload workflow:
+//
+//   1. Create GPU buffers (VBO, IBO) with the appropriate usage flags.
+//   2. Create *transfer buffers* — CPU-writable staging memory.
+//   3. Map the transfer buffers, memcpy data in, then unmap.
+//   4. Record copy commands into a command buffer via a CopyPass.
+//   5. Submit the command buffer — the GPU performs the DMA.
+//   6. Release the transfer buffers (no longer needed after submit).
+//
+// This is the same pattern used in Vulkan staging buffer uploads.
 
 void uploadMesh(Mesh& mesh)
 {
@@ -279,8 +460,19 @@ void uploadMesh(Mesh& mesh)
 }
 
 // ======================================================
-// LOD
+// LOD (Level-of-Detail) decision
 // ======================================================
+//
+// The LOD heuristic is distance-based.  For each chunk:
+//   1. Compute the 3D center of the chunk on the cube surface.
+//   2. Measure the Euclidean distance from the camera to that center.
+//   3. Compare against a split threshold that *shrinks* with depth:
+//        threshold = SPLIT_DISTANCE / (level + 1)
+//      This means deeper chunks (smaller on screen) require the camera
+//      to be closer before they split further.
+//
+// Note: chunkCenter returns a point on the cube, not the sphere.  For LOD
+// decisions this approximation is close enough and avoids a normalize().
 
 Vec3 chunkCenter(Chunk* c)
 {
@@ -300,8 +492,22 @@ bool shouldSplit(Chunk* c)
 }
 
 // ======================================================
-// Quadtree
+// Quadtree operations
 // ======================================================
+//
+// split()  — subdivide a leaf into 4 children.  Each child covers one
+//            quadrant of the parent's UV range.  A mesh is immediately
+//            generated and uploaded for each child so it is ready to draw.
+//
+// merge()  — collapse children back into the parent (reverse of split).
+//            The parent becomes a leaf again and its own mesh is drawn.
+//            Children are freed.
+//
+// update() — recursive per-frame traversal.  At every node:
+//            • If the LOD heuristic says "split" and we're a leaf → split.
+//            • If already split → recurse into children.
+//            • If the heuristic says "don't split" and we have children → merge.
+//            This gives smooth, camera-dependent adaptive tessellation.
 
 void split(Chunk* c)
 {
@@ -351,6 +557,13 @@ void update(Chunk* c)
 // ======================================================
 // Drawing
 // ======================================================
+//
+// drawMesh()  — binds one chunk's VBO and IBO, then issues an indexed draw
+//               call.  This is the lowest-level draw operation.
+//
+// drawChunk() — recursively walks the quadtree.  Only leaf nodes draw;
+//               internal nodes forward to their children.  This ensures
+//               that geometry is drawn at the correct LOD level everywhere.
 
 void drawMesh(SDL_GPURenderPass* pass, const Mesh& mesh)
 {
@@ -390,8 +603,14 @@ void drawChunk(SDL_GPURenderPass* pass, Chunk* c)
 }
 
 // ======================================================
-// Planet
+// Planet (top-level management)
 // ======================================================
+//
+// The planet is represented by 6 root chunks — one per cube face.
+// initPlanet()   creates the 6 roots, generates their meshes, and uploads.
+// updatePlanet() runs the LOD update on every root each frame.
+// drawPlanet()   binds the active pipeline, pushes the MVP uniform, then
+//                draws all roots (which recursively draw their leaves).
 
 std::vector<Chunk*> roots;
 
@@ -412,12 +631,24 @@ void updatePlanet()
         update(r);
 }
 
-void drawPlanet(SDL_GPURenderPass* pass)
+// drawPlanet — called once per frame inside the render pass.
+//
+//  1. Bind the active graphics pipeline (fill or wireframe).
+//  2. Build the MVP matrix for the current camera and push it to the
+//     vertex shader's uniform slot 0.  SDL_PushGPUVertexUniformData
+//     is a "push constant"-style API: the data is embedded in the
+//     command buffer rather than living in a persistent GPU buffer.
+//  3. Draw every root chunk (which recurses into leaves).
+void drawPlanet(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, float aspect)
 {
     if (pipeline == nullptr)
         return;
 
     SDL_BindGPUGraphicsPipeline(pass, pipeline);
+
+    CameraUBO ubo;
+    buildMVP(ubo.mvp, aspect);
+    SDL_PushGPUVertexUniformData(cmd, 0, &ubo, sizeof(ubo));
 
     for (auto r : roots)
         drawChunk(pass, r);
@@ -426,8 +657,16 @@ void drawPlanet(SDL_GPURenderPass* pass)
 // ======================================================
 // Shader loading
 // ======================================================
+//
+// loadShader() reads a pre-compiled SPIR-V binary from disk and creates an
+// SDL_GPUShader object.  The caller must declare how many resource bindings
+// the shader uses (samplers, storage buffers, uniform buffers) because
+// SDL3's GPU abstraction needs this metadata to set up the backend.
+//
+// For our vertex shader: numUniformBuffers = 1 (the MVP matrix).
+// For our fragment shader: numUniformBuffers = 0 (no uniforms).
 
-SDL_GPUShader* loadShader(const char* path, SDL_GPUShaderStage stage)
+SDL_GPUShader* loadShader(const char* path, SDL_GPUShaderStage stage, Uint32 numUniformBuffers = 0)
 {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file.is_open())
@@ -458,6 +697,7 @@ SDL_GPUShader* loadShader(const char* path, SDL_GPUShaderStage stage)
     info.entrypoint = "main";
     info.format = SDL_GPU_SHADERFORMAT_SPIRV;
     info.stage = stage;
+    info.num_uniform_buffers = numUniformBuffers;
 
     SDL_GPUShader* shader = SDL_CreateGPUShader(device, &info);
     if (shader == nullptr)
@@ -469,13 +709,31 @@ SDL_GPUShader* loadShader(const char* path, SDL_GPUShaderStage stage)
 }
 
 // ======================================================
-// Pipeline
+// Pipeline creation
 // ======================================================
+//
+// A graphics pipeline in SDL3's GPU API (like Vulkan) is an immutable object
+// that bundles together:
+//   - Shaders (vertex + fragment)
+//   - Vertex input layout (how to interpret VBO data)
+//   - Primitive topology (triangle list)
+//   - Rasterizer state (fill mode, cull mode, front face)
+//   - Depth/stencil state
+//   - Color/depth target formats
+//
+// We create TWO pipelines that are identical except for fill_mode:
+//   fillPipeline  — SDL_GPU_FILLMODE_FILL  (solid)
+//   wirePipeline  — SDL_GPU_FILLMODE_LINE  (wireframe)
+// The active one is swapped at runtime via the '0'/'1' keys.
+//
+// Vertex layout: one buffer, one attribute at location 0 (float3 position).
+// Depth testing: enabled, compare LESS, write enabled, D32_FLOAT format.
+// Back-face culling: enabled, CCW front face.
 
-bool createPipeline(SDL_GPUTextureFormat format)
+bool createPipelines(SDL_GPUTextureFormat format)
 {
-    SDL_GPUShader* vs = loadShader("vert.spv", SDL_GPU_SHADERSTAGE_VERTEX);
-    SDL_GPUShader* fs = loadShader("frag.spv", SDL_GPU_SHADERSTAGE_FRAGMENT);
+    SDL_GPUShader* vs = loadShader("shaders/vert.spv", SDL_GPU_SHADERSTAGE_VERTEX, 1);
+    SDL_GPUShader* fs = loadShader("shaders/frag.spv", SDL_GPU_SHADERSTAGE_FRAGMENT);
 
     if (vs == nullptr || fs == nullptr)
     {
@@ -507,26 +765,60 @@ bool createPipeline(SDL_GPUTextureFormat format)
     info.vertex_input_state.vertex_attributes = &vertexAttr;
     info.vertex_input_state.num_vertex_attributes = 1;
     info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_BACK;
+    info.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+    info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    info.depth_stencil_state.enable_depth_test = true;
+    info.depth_stencil_state.enable_depth_write = true;
+    info.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS;
     info.target_info.color_target_descriptions = &colorTargetDesc;
     info.target_info.num_color_targets = 1;
+    info.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+    info.target_info.has_depth_stencil_target = true;
 
-    pipeline = SDL_CreateGPUGraphicsPipeline(device, &info);
+    fillPipeline = SDL_CreateGPUGraphicsPipeline(device, &info);
+
+    info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_LINE;
+    wirePipeline = SDL_CreateGPUGraphicsPipeline(device, &info);
 
     SDL_ReleaseGPUShader(device, vs);
     SDL_ReleaseGPUShader(device, fs);
 
-    if (pipeline == nullptr)
+    if (fillPipeline == nullptr || wirePipeline == nullptr)
     {
         std::fprintf(stderr, "SDL_CreateGPUGraphicsPipeline failed: %s\n", SDL_GetError());
         return false;
     }
 
+    pipeline = fillPipeline;
     return true;
 }
 
 // ======================================================
-// MAIN
+// MAIN — Application entry point
 // ======================================================
+//
+// Initialization sequence:
+//   1. SDL_Init          — start SDL video subsystem.
+//   2. SDL_CreateWindow  — open a 1280×720 resizable window.
+//   3. SDL_CreateGPUDevice — create the GPU context (requests SPIR-V support).
+//   4. SDL_ClaimWindowForGPUDevice — associate the window with the GPU device
+//      so we can acquire swapchain textures from it.
+//   5. createPipelines   — compile shaders, build fill + wireframe pipelines.
+//   6. Create depth texture — a 1280×720 D32_FLOAT render target.
+//   7. initPlanet        — build the 6 root chunks.
+//
+// Main loop (each frame):
+//   1. Poll events — handle quit and keyboard (wireframe toggle).
+//   2. updatePlanet — run LOD quadtree split/merge.
+//   3. Acquire a command buffer and swapchain texture.
+//   4. Begin a render pass with color clear + depth clear.
+//   5. drawPlanet — push MVP, draw all chunks.
+//   6. End pass, submit command buffer.
+//
+// Cleanup:
+//   Release depth texture, both pipelines, unclaim window, destroy device
+//   and window, then SDL_Quit.
 
 int main(int argc, char** argv)
 {
@@ -575,9 +867,27 @@ int main(int argc, char** argv)
     SDL_GPUTextureFormat swapFormat =
         SDL_GetGPUSwapchainTextureFormat(device, window);
 
-    if (!createPipeline(swapFormat))
+    if (!createPipelines(swapFormat))
     {
         std::fprintf(stderr, "Pipeline creation failed. Rendering will be disabled until shader files are provided.\n");
+    }
+
+    // Create depth texture
+    {
+        SDL_GPUTextureCreateInfo depthInfo{};
+        depthInfo.type = SDL_GPU_TEXTURETYPE_2D;
+        depthInfo.format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+        depthInfo.width = 1280;
+        depthInfo.height = 720;
+        depthInfo.layer_count_or_depth = 1;
+        depthInfo.num_levels = 1;
+        depthInfo.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+
+        depthTexture = SDL_CreateGPUTexture(device, &depthInfo);
+        if (depthTexture == nullptr)
+        {
+            std::fprintf(stderr, "Failed to create depth texture: %s\n", SDL_GetError());
+        }
     }
 
     initPlanet();
@@ -591,6 +901,13 @@ int main(int argc, char** argv)
         {
             if (e.type == SDL_EVENT_QUIT)
                 running = false;
+            if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat)
+            {
+                if (e.key.key == SDLK_1)
+                    pipeline = wirePipeline;
+                else if (e.key.key == SDLK_0)
+                    pipeline = fillPipeline;
+            }
         }
 
         updatePlanet();
@@ -624,7 +941,15 @@ int main(int argc, char** argv)
         colorTarget.load_op = SDL_GPU_LOADOP_CLEAR;
         colorTarget.store_op = SDL_GPU_STOREOP_STORE;
 
-        SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &colorTarget, 1, nullptr);
+        SDL_GPUDepthStencilTargetInfo depthTarget{};
+        depthTarget.texture = depthTexture;
+        depthTarget.clear_depth = 1.0f;
+        depthTarget.load_op = SDL_GPU_LOADOP_CLEAR;
+        depthTarget.store_op = SDL_GPU_STOREOP_DONT_CARE;
+        depthTarget.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+        depthTarget.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+
+        SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &colorTarget, 1, &depthTarget);
         if (pass == nullptr)
         {
             std::fprintf(stderr, "SDL_BeginGPURenderPass failed: %s\n", SDL_GetError());
@@ -632,7 +957,7 @@ int main(int argc, char** argv)
             break;
         }
 
-        drawPlanet(pass);
+        drawPlanet(pass, cmd, 1280.0f / 720.0f);
 
         SDL_EndGPURenderPass(pass);
 
@@ -643,8 +968,13 @@ int main(int argc, char** argv)
         }
     }
 
-    if (pipeline)
-        SDL_ReleaseGPUGraphicsPipeline(device, pipeline);
+    if (depthTexture)
+        SDL_ReleaseGPUTexture(device, depthTexture);
+
+    if (fillPipeline)
+        SDL_ReleaseGPUGraphicsPipeline(device, fillPipeline);
+    if (wirePipeline)
+        SDL_ReleaseGPUGraphicsPipeline(device, wirePipeline);
 
     SDL_ReleaseWindowFromGPUDevice(device, window);
     SDL_DestroyGPUDevice(device);

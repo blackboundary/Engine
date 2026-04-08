@@ -8,7 +8,7 @@ CXXFLAGS = -std=c++11 -Wall -I src/include
 LDFLAGS = -L src/lib -lSDL3
 
 # Makefile settings - Can be customized.
-APPNAME = planet_renderer
+APPNAME = pr
 EXT = .cpp
 SRCDIR = /dev/planet-renderer
 OBJDIR = obj
