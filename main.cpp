@@ -59,10 +59,10 @@ float length(Vec3 v)
 // ======================================================
 //
 // The camera sits on the +Z axis looking towards the origin where the unit
-// sphere is centered.  cameraPos.z = 3 places it far enough to see the whole
+// sphere is centered.  cameraPos.z = 150 places it far enough to see the whole
 // sphere with a 45° field of view.
 
-Vec3 cameraPos = {0, 0, 3};
+Vec3 cameraPos = {0, 0, 100.f};
 
 // CameraUBO matches the std140 layout expected by the vertex shader:
 //   layout(set = 1, binding = 0) uniform UBO { mat4 mvp; };
@@ -99,6 +99,9 @@ struct CameraUBO
 // columns (c), rows (r), and the summation index (k).
 void buildMVP(float* m, float aspect)
 {
+    float model[16]{}; // Not strictly needed since it's identity, but we'll fill it for clarity.
+    model[0] = 1; model[5] = 1; model[10] = 1; model[15] = 1; 
+
     float fov = 45.0f * 3.14159265f / 180.0f;
     float f = 1.0f / tanf(fov * 0.5f);
     float near = 0.1f;
@@ -119,12 +122,12 @@ void buildMVP(float* m, float aspect)
     view[0]  = 1; view[5]  = 1; view[10] = 1; view[15] = 1;
     view[12] = tx; view[13] = ty; view[14] = tz;
 
-    // m = proj * view  (column-major storage: m[col*4 + row])
+    // m = proj * view * model (column-major storage: m[col*4 + row])
     for (int i = 0; i < 16; i++) m[i] = 0;
     for (int c = 0; c < 4; c++)
     for (int r = 0; r < 4; r++)
     for (int k = 0; k < 4; k++)
-        m[c * 4 + r] += proj[k * 4 + r] * view[c * 4 + k];
+        m[c * 4 + r] += proj[k * 4 + r] * view[c * 4 + k] * model[k * 4 + k]; // model is identity, so model[k*4+k] is 1 when k==c, else 0
 }
 
 // ======================================================
@@ -901,13 +904,28 @@ int main(int argc, char** argv)
         {
             if (e.type == SDL_EVENT_QUIT)
                 running = false;
-            if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat)
+            if (e.type == SDL_EVENT_KEY_DOWN)
             {
-                if (e.key.key == SDLK_1)
-                    pipeline = wirePipeline;
-                else if (e.key.key == SDLK_0)
-                    pipeline = fillPipeline;
+                if (!e.key.repeat)
+                {
+                    if (e.key.key == SDLK_1)
+                        pipeline = wirePipeline;
+                    else if (e.key.key == SDLK_0)
+                        pipeline = fillPipeline;
+                }else{
+
+                    if (e.key.key == SDLK_W)
+                    {
+                        cameraPos.z -= 1.0f;
+                    }
+                    else if (e.key.key == SDLK_S)
+                    {
+                        cameraPos.z += 1.0f;
+                    }
+                                        
+                }
             }
+            
         }
 
         updatePlanet();

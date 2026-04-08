@@ -40,7 +40,8 @@ layout(location = 0) out vec3 fragNormal;
 
 void main()
 {
-    vec3 sphere = normalize(inPos);
+    float RADIUS = 50.0;
+    vec3 sphere = normalize(inPos) * RADIUS;
     fragNormal = sphere;
     gl_Position = mvp * vec4(sphere, 1.0);
 }

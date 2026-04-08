@@ -6,9 +6,11 @@
 CC = g++
 CXXFLAGS = -std=c++11 -Wall -I src/include
 LDFLAGS = -L src/lib -lSDL3
+GLSLC = glslc
 
 # Makefile settings - Can be customized.
 APPNAME = pr
+SHADERDIR = shaders
 EXT = .cpp
 SRCDIR = /dev/planet-renderer
 OBJDIR = obj
@@ -29,7 +31,17 @@ WDELOBJ = $(SRC:$(SRCDIR)/%$(EXT)=$(OBJDIR)\\%.o)
 ####################### Targets beginning here #########################
 ########################################################################
 
-all: $(APPNAME)
+all: shaders $(APPNAME)
+
+# Shader compilation — .glsl → .spv (auto-rebuilt when source changes)
+.PHONY: shaders
+shaders: $(SHADERDIR)/vert.spv $(SHADERDIR)/frag.spv
+
+$(SHADERDIR)/vert.spv: $(SHADERDIR)/vert.glsl
+	$(GLSLC) -fshader-stage=vert $< -o $@
+
+$(SHADERDIR)/frag.spv: $(SHADERDIR)/frag.glsl
+	$(GLSLC) -fshader-stage=frag $< -o $@
 
 # Builds the app
 $(APPNAME): $(OBJ)
