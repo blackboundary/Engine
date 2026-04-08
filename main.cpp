@@ -921,17 +921,13 @@ int main(int argc, char** argv)
                         pipeline = wirePipeline;
                     else if (e.key.key == SDLK_0)
                         pipeline = fillPipeline;
-                }else{
-
+                }
+                else
+                {
                     if (e.key.key == SDLK_W)
-                    {
                         cameraPos.z -= 1.0f;
-                    }
                     else if (e.key.key == SDLK_S)
-                    {
-                        cameraPos.z += 1.0f;
-                    }
-
+                    cameraPos.z += 1.0f;
                 }
             }
             
