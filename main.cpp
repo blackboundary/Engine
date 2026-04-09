@@ -152,6 +152,9 @@ const int GRID = 16;
 const int MAX_LEVEL = 6;
 const float PLANET_RADIUS = 50.0f;
 const float SPLIT_DISTANCE = PLANET_RADIUS * 1.5f;
+const int TARGET_FPS = 60;
+const double TARGET_FRAME_TIME = 1000.0 / TARGET_FPS;  // in milliseconds
+const float CAMERA_SPEED = 25.0f;  // units per second
 
 // ======================================================
 // GPU globals
@@ -905,9 +908,26 @@ int main(int argc, char** argv)
     initPlanet();
 
     bool running = true;
+    bool keyW = false, keyS = false;
+
+    uint64_t currentTime = SDL_GetPerformanceCounter();
+    uint64_t lastTime = 0;
+    uint64_t frameStartTime = 0;
+    double dt = 0;
 
     while (running)
     {
+        frameStartTime = SDL_GetPerformanceCounter();
+
+        lastTime = currentTime;
+        currentTime = SDL_GetPerformanceCounter();
+        dt = static_cast<double>((currentTime - lastTime) * 1000 / SDL_GetPerformanceFrequency()); // delta time in seconds
+
+        double const fps =  static_cast<double>(1000 / dt);
+
+        printf("\rFPS: %.4f", fps);
+        fflush(stdout);
+
         SDL_Event e;
         while (SDL_PollEvent(&e))
         {
@@ -921,17 +941,25 @@ int main(int argc, char** argv)
                         pipeline = wirePipeline;
                     else if (e.key.key == SDLK_0)
                         pipeline = fillPipeline;
-                }
-                else
-                {
-                    if (e.key.key == SDLK_W)
-                        cameraPos.z -= 1.0f;
+                    else if (e.key.key == SDLK_W)
+                        keyW = true;
                     else if (e.key.key == SDLK_S)
-                    cameraPos.z += 1.0f;
+                        keyS = true;
                 }
             }
-            
+            else if (e.type == SDL_EVENT_KEY_UP)
+            {
+                if (e.key.key == SDLK_W)
+                    keyW = false;
+                else if (e.key.key == SDLK_S)
+                    keyS = false;
+            }
         }
+
+        // Update camera position based on held keys and delta time
+        double dtSeconds = dt / 1000.0;  // convert ms to seconds
+        if (keyW) cameraPos.z -= CAMERA_SPEED * dtSeconds;
+        if (keyS) cameraPos.z += CAMERA_SPEED * dtSeconds;
 
         updatePlanet();
 
@@ -988,6 +1016,16 @@ int main(int argc, char** argv)
         {
             std::fprintf(stderr, "SDL_SubmitGPUCommandBuffer failed: %s\n", SDL_GetError());
             break;
+        }
+
+        // Frame rate cap
+        uint64_t frameEndTime = SDL_GetPerformanceCounter();
+        double frameElapsedMs = static_cast<double>((frameEndTime - frameStartTime) * 1000 / SDL_GetPerformanceFrequency());
+        double sleepTimeMs = TARGET_FRAME_TIME - frameElapsedMs;
+
+        if (sleepTimeMs > 0)
+        {
+            SDL_Delay(static_cast<Uint32>(sleepTimeMs));
         }
     }
 
