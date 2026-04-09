@@ -62,7 +62,9 @@ float length(Vec3 v)
 // sphere is centered.  cameraPos.z = 150 places it far enough to see the whole
 // sphere with a 45° field of view.
 
+Vec3 planetCenter = {0, 0, 0};   // Explicit planet center position
 Vec3 cameraPos = {0, 0, 100.f};
+Vec3 playerPos = {0, 0, 60.f};
 
 // CameraUBO matches the std140 layout expected by the vertex shader:
 //   layout(set = 1, binding = 0) uniform UBO { mat4 mvp; };
@@ -78,13 +80,13 @@ struct CameraUBO
 // The rendering pipeline transforms every vertex by:
 //   clipPos = proj * view * vertexPos
 //
-// MODEL matrix:  identity — the sphere is already at the origin.
+// MODEL matrix:  identity — the sphere is already at planetCenter.
 //
-// VIEW matrix:   a pure translation that moves the world by -cameraPos.
+// VIEW matrix:   a pure translation that moves the world by -(cameraPos - planetCenter).
 //                Because the camera has no rotation (axis-aligned, looking
-//                down -Z), the view matrix is just:
+//                down -Z), the view matrix is:
 //                  | 1  0  0  tx |
-//                  | 0  1  0  ty |    where tx/ty/tz = -cameraPos
+//                  | 0  1  0  ty |    where tx/ty/tz = -(cameraPos - planetCenter)
 //                  | 0  0  1  tz |
 //                  | 0  0  0   1 |
 //
@@ -115,9 +117,9 @@ void buildMVP(float* m, float aspect)
     proj[11] = -1.0f;
     proj[14] = (near * far) / (near - far);
 
-    float tx = -cameraPos.x;
-    float ty = -cameraPos.y;
-    float tz = -cameraPos.z;
+    float tx = -(cameraPos.x - planetCenter.x);
+    float ty = -(cameraPos.y - planetCenter.y);
+    float tz = -(cameraPos.z - planetCenter.z);
 
     float view[16]{};
     view[0]  = 1; view[5]  = 1; view[10] = 1; view[15] = 1;
@@ -155,6 +157,7 @@ const float SPLIT_DISTANCE = PLANET_RADIUS * 1.5f;
 const int TARGET_FPS = 60;
 const double TARGET_FRAME_TIME = 1000.0 / TARGET_FPS;  // in milliseconds
 const float CAMERA_SPEED = 25.0f;  // units per second
+const float PLAYER_SPEED = 10.0f;  // units per second
 
 // ======================================================
 // GPU globals
@@ -472,15 +475,14 @@ void uploadMesh(Mesh& mesh)
 // ======================================================
 //
 // The LOD heuristic is distance-based.  For each chunk:
-//   1. Compute the 3D center of the chunk on the cube surface.
-//   2. Measure the Euclidean distance from the camera to that center.
+//   1. Compute the 3D center of the chunk on the sphere surface (relative to planetCenter).
+//   2. Measure the Euclidean distance from playerPos to that center.
 //   3. Compare against a split threshold that *shrinks* with depth:
 //        threshold = SPLIT_DISTANCE / (level + 1)
 //      This means deeper chunks (smaller on screen) require the camera
 //      to be closer before they split further.
 //
-// Note: chunkCenter returns a point on the cube, not the sphere.  For LOD
-// decisions this approximation is close enough and avoids a normalize().
+// Note: chunkCenter returns a point on the sphere, relative to planetCenter.
 
 Vec3 chunkCenter(Chunk* c)
 {
@@ -490,13 +492,16 @@ Vec3 chunkCenter(Chunk* c)
     Vec3 p = faceToCube(c->face, u, v);
     float len = length(p);
     // Scale from unit-cube surface to planet radius (matches shader RADIUS)
-    return {p.x / len * PLANET_RADIUS, p.y / len * PLANET_RADIUS, p.z / len * PLANET_RADIUS};
+    Vec3 center = {p.x / len * PLANET_RADIUS, p.y / len * PLANET_RADIUS, p.z / len * PLANET_RADIUS};
+    
+    // Return position relative to planetCenter
+    return {planetCenter.x + center.x, planetCenter.y + center.y, planetCenter.z + center.z};
 }
 
 bool shouldSplit(Chunk* c)
 {
     Vec3 center = chunkCenter(c);
-    float dist = length(center - cameraPos);
+    float dist = length(center - playerPos);
 
     return dist < SPLIT_DISTANCE / (c->level + 1)
         && c->level < MAX_LEVEL;
@@ -909,6 +914,7 @@ int main(int argc, char** argv)
 
     bool running = true;
     bool keyW = false, keyS = false;
+    bool keyNorth = false, keySouth = false;
 
     uint64_t currentTime = SDL_GetPerformanceCounter();
     uint64_t lastTime = 0;
@@ -945,6 +951,10 @@ int main(int argc, char** argv)
                         keyW = true;
                     else if (e.key.key == SDLK_S)
                         keyS = true;
+                    else if (e.key.key == SDLK_UP)
+                        keyNorth = true;
+                    else if (e.key.key == SDLK_DOWN)
+                        keySouth = true;
                 }
             }
             else if (e.type == SDL_EVENT_KEY_UP)
@@ -953,6 +963,10 @@ int main(int argc, char** argv)
                     keyW = false;
                 else if (e.key.key == SDLK_S)
                     keyS = false;
+                else if (e.key.key == SDLK_UP)
+                    keyNorth = false;
+                else if (e.key.key == SDLK_DOWN)
+                    keySouth = false;
             }
         }
 
@@ -960,6 +974,9 @@ int main(int argc, char** argv)
         double dtSeconds = dt / 1000.0;  // convert ms to seconds
         if (keyW) cameraPos.z -= CAMERA_SPEED * dtSeconds;
         if (keyS) cameraPos.z += CAMERA_SPEED * dtSeconds;
+        // playerPos is used for LOD decisions, for debugging we can move it with arrow keys
+        if (keyNorth) playerPos.z -= PLAYER_SPEED * dtSeconds;
+        if (keySouth) playerPos.z += PLAYER_SPEED * dtSeconds;
 
         updatePlanet();
 

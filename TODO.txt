@@ -1,0 +1,4 @@
+TODO:
+======
+
+- Implement a player camera that will work as free camera for "space navigation"
