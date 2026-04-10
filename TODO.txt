@@ -1,4 +1,5 @@
 TODO:
 ======
 
-- Implement a player camera that will work as free camera for "space navigation"
+x Implement a player camera that will work as free camera for "space navigation"
+- Add noise to the terrain mesh of planet

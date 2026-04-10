@@ -7,6 +7,32 @@ The current implementation of the Quatrees is, in fact, quite primive in that th
 
 Dev log:
 
+CHANGES TO IMPLEMENTATION (10-04-2026):
+==========================
+
+Added:
+- Free camera system using yaw/pitch angles with mouse look (SDL relative mouse mode)
+- cameraFrame() computes forward/right/up basis vectors from yaw and pitch each frame
+- buildViewMatrix() constructs a proper right-handed view matrix from camera basis
+- mat4Mul() for 4×4 column-major matrix multiplication
+- WASD movement along camera basis vectors, Space/Tab for vertical movement
+- ESC key toggles mouse lock (SDL_SetWindowRelativeMouseMode)
+- Player entity with orbital movement around planet center (arrow keys, spherical coordinates)
+- Player rendered as a small cube-sphere mesh (generateSphereMesh)
+- Separated player code into its own section (initPlayer, drawPlayer)
+- buildMVP() accepts an optional translation parameter for positioning models
+- Rodrigues rotation formula (MATH_ROTATE_AROUND) for vector rotation
+
+Removed:
+- Fixed camera looking at origin from +Z axis
+- camLookAt variable (unused after free camera switch)
+- CameraUBO struct name (renamed to VertexUBO)
+
+Modified:
+- VertexUBO now carries both mvp matrix and params[] (params[0] = radius)
+- LOD split/merge decision uses playerPos instead of cameraPos
+- All section comments condensed to 1-3 lines reflecting current implementation
+
 CHANGES TO IMPLEMENTATION (09-04-2026):
 ==========================
 
