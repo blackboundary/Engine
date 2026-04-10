@@ -126,7 +126,7 @@ void buildViewMatrix(float* view, const Vec3& pos, const Vec3& fwd, const Vec3& 
 }
 
 // 4x4 column-major matrix multiply: out = a * b
-void mat4Mul(float* out, const float* a, const float* b)
+void MATH_MAT4_MUL(float* out, const float* a, const float* b)
 {
     for (int i = 0; i < 16; i++) out[i] = 0;
     for (int c = 0; c < 4; c++)
@@ -163,8 +163,8 @@ void buildMVP(float* m, float aspect, const Vec3& translation = {0,0,0})
 
     // m = proj * view * model
     float vm[16]{};
-    mat4Mul(vm, view, model);
-    mat4Mul(m, proj, vm);
+    MATH_MAT4_MUL(vm, view, model);
+    MATH_MAT4_MUL(m, proj, vm);
 }
 
 // Constants
