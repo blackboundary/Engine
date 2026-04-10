@@ -81,7 +81,7 @@ void MATH_ROTATE_AROUND(Vec3* vectorToRotate, const Vec3& axis, float angle){
 
 // Camera state (free camera using yaw/pitch angles)
 Vec3 planetCenter = {0, 0, 0};
-Vec3 cameraPos = {0, 0, 100.f};
+Vec3 cameraPos = {0, 0, 150.f};
 Vec3 playerPos = {0, 0, 60.f};
 float playerOrbitYaw = 0.0f;
 float playerOrbitPitch = 0.0f;
@@ -953,15 +953,12 @@ int main(int argc, char** argv)
         // Apply velocity to camera position
         cameraPos = cameraPos + velocity * static_cast<float>(dtSeconds);
         
-        // Rotate playerPos around planetCenter using arrow keys
+        // Rotate playerPos around planetCenter
+        playerOrbitYaw += static_cast<float>(dtSeconds) * 0.5f;
         if (keyEast)  playerOrbitYaw += PLAYER_SPEED * 0.02f * dtSeconds;
         if (keyWest)  playerOrbitYaw -= PLAYER_SPEED * 0.02f * dtSeconds;
         if (keyNorth) playerOrbitPitch += PLAYER_SPEED * 0.02f * dtSeconds;
         if (keySouth) playerOrbitPitch -= PLAYER_SPEED * 0.02f * dtSeconds;
-
-        float pitchMax = MATH_PI * 0.49f;
-        if (playerOrbitPitch >  pitchMax) playerOrbitPitch =  pitchMax;
-        if (playerOrbitPitch < -pitchMax) playerOrbitPitch = -pitchMax;
 
         playerPos = planetCenter + Vec3{
             cosf(playerOrbitPitch) * sinf(playerOrbitYaw) * playerOrbitRadius,
