@@ -30,12 +30,12 @@ int SCREEN_HEIGHT = 720;
 
 struct Vec2 { float x, y; };
 struct Vec3 { float x, y, z; };
-struct Vec4 { float a, b, c, d; };  // also used for frustum planes (a,b,c = normal, d = offset)
+struct Vec4 { float x, y, z, w; };  // also used for frustum planes (x,y,z = normal, w = offset)
 
-Vec4 operator+(const Vec4& a, const Vec4& b) { return {a.a + b.a, a.b + b.b, a.c + b.c, a.d + b.d}; }
-Vec4 operator-(const Vec4& a, const Vec4& b) { return {a.a - b.a, a.b - b.b, a.c - b.c, a.d - b.d}; }
-float operator*(const Vec4& a, const Vec4& b) { return a.a * b.a + a.b * b.b + a.c * b.c + a.d * b.d; }
-Vec4 operator*(const Vec4& v, float scalar) { return {v.a * scalar, v.b * scalar, v.c * scalar, v.d * scalar}; }
+Vec4 operator+(const Vec4& a, const Vec4& b) { return {a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w}; }
+Vec4 operator-(const Vec4& a, const Vec4& b) { return {a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w}; }
+float operator*(const Vec4& a, const Vec4& b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
+Vec4 operator*(const Vec4& v, float scalar) { return {v.x * scalar, v.y * scalar, v.z * scalar, v.w * scalar}; }
 Vec4 operator*(float scalar, const Vec4& v) { return v * scalar; }
 
 Vec3 operator+(const Vec3& a, const Vec3& b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
@@ -74,10 +74,10 @@ float MATH_VEC4_NORM_2(const Vec4& v) { return sqrtf(v * v); }
 void MATH_VEC4_NORMALIZE(Vec4* v){
     float const len = MATH_VEC4_NORM_2(*v);
     if (len > 0) {
-        v->a /= len;
-        v->b /= len;
-        v->c /= len;
-        v->d /= len;
+        v->x /= len;
+        v->y /= len;
+        v->z /= len;
+        v->w /= len;
     }
 }
 
@@ -461,7 +461,7 @@ bool isChunkVisible(Chunk* c, const Vec4* planes)
     float radius = chunkBoundingRadius(c);
     for (int i = 0; i < 6; i++)
     {
-        float dist = planes[i].a * center.x + planes[i].b * center.y + planes[i].c * center.z + planes[i].d;
+        float dist = planes[i].x * center.x + planes[i].y * center.y + planes[i].z * center.z + planes[i].w;
         if (dist < -radius)
             return false;
     }
@@ -871,53 +871,53 @@ void updateDepthTextureUponWindowResize(SDL_GPUTexture** depthTexture,
 void extractFrustumPlanes(float* mvp, Vec4* planes)
 {
     // Left plane
-    planes[0].a = mvp[3] + mvp[0];
-    planes[0].b = mvp[7] + mvp[4];
-    planes[0].c = mvp[11] + mvp[8];
-    planes[0].d = mvp[15] + mvp[12];
+    planes[0].x = mvp[3] + mvp[0];
+    planes[0].y = mvp[7] + mvp[4];
+    planes[0].z = mvp[11] + mvp[8];
+    planes[0].w = mvp[15] + mvp[12];
 
     // Right plane
-    planes[1].a = mvp[3] - mvp[0];
-    planes[1].b = mvp[7] - mvp[4];
-    planes[1].c = mvp[11] - mvp[8];
-    planes[1].d = mvp[15] - mvp[12];
+    planes[1].x = mvp[3] - mvp[0];
+    planes[1].y = mvp[7] - mvp[4];
+    planes[1].z = mvp[11] - mvp[8];
+    planes[1].w = mvp[15] - mvp[12];
 
     // Bottom plane
-    planes[2].a = mvp[3] + mvp[1];
-    planes[2].b = mvp[7] + mvp[5];
-    planes[2].c = mvp[11] + mvp[9];
-    planes[2].d = mvp[15] + mvp[13];
+    planes[2].x = mvp[3] + mvp[1];
+    planes[2].y = mvp[7] + mvp[5];
+    planes[2].z = mvp[11] + mvp[9];
+    planes[2].w = mvp[15] + mvp[13];
 
     // Top plane
-    planes[3].a = mvp[3] - mvp[1];
-    planes[3].b = mvp[7] - mvp[5];
-    planes[3].c = mvp[11] - mvp[9];
-    planes[3].d = mvp[15] - mvp[13];
+    planes[3].x = mvp[3] - mvp[1];
+    planes[3].y = mvp[7] - mvp[5];
+    planes[3].z = mvp[11] - mvp[9];
+    planes[3].w = mvp[15] - mvp[13];
 
     // Near plane
-    planes[4].a = mvp[3] + mvp[2];
-    planes[4].b = mvp[7] + mvp[6];
-    planes[4].c = mvp[11] + mvp[10];
-    planes[4].d = mvp[15] + mvp[14];
+    planes[4].x = mvp[3] + mvp[2];
+    planes[4].y = mvp[7] + mvp[6];
+    planes[4].z = mvp[11] + mvp[10];
+    planes[4].w = mvp[15] + mvp[14];
 
     // Far plane
-    planes[5].a = mvp[3] - mvp[2];
-    planes[5].b = mvp[7] - mvp[6];
-    planes[5].c = mvp[11] - mvp[10];
-    planes[5].d = mvp[15] - mvp[14];
+    planes[5].x = mvp[3] - mvp[2];
+    planes[5].y = mvp[7] - mvp[6];
+    planes[5].z = mvp[11] - mvp[10];
+    planes[5].w = mvp[15] - mvp[14];
 
     // Normalize planes
     for (int i = 0; i < 6; i++)
     {
-        float const length = sqrtf(planes[i].a * planes[i].a 
-            + planes[i].b * planes[i].b 
-            + planes[i].c * planes[i].c);
+        float const length = sqrtf(planes[i].x * planes[i].x 
+            + planes[i].y * planes[i].y 
+            + planes[i].z * planes[i].z);
         if (length > 0)
         {
-            planes[i].a /= length;
-            planes[i].b /= length;
-            planes[i].c /= length;
-            planes[i].d /= length;
+            planes[i].x /= length;
+            planes[i].y /= length;
+            planes[i].z /= length;
+            planes[i].w /= length;
         }
     }
 }  
