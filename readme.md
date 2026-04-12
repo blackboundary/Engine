@@ -7,6 +7,33 @@ The current implementation of the Quatrees is, in fact, quite primive in that th
 
 Dev log:
 
+CHANGES TO IMPLEMENTATION (12-04-2026):
+==========================
+
+Added:
+- Frustum culling using Gribb/Hartmann plane extraction from the MVP matrix
+- cubeToSphere() maps chunk UV coordinates to world-space sphere surface points
+- chunkCenter() and chunkBoundingRadius() compute bounding spheres for chunks
+- isChunkVisible() tests chunk bounding sphere against 6 frustum planes
+- extractFrustumPlanes() extracts and normalizes frustum planes from MVP (3D normal length)
+- Frustum planes extracted before both LOD update and draw traversal
+- g_cullCount tracks chunks culled per frame
+- Exponential LOD split distance: SPLIT_DISTANCE / (1 << level) instead of linear / (level+1)
+- Hysteresis for LOD transitions: merge triggers 30% farther than split (MERGE_HYSTERESIS = 1.3)
+- shouldMerge() function with separate threshold from shouldSplit()
+- update() now has three-way logic: split if close, merge if far, hold in hysteresis band
+- Scoped CPU timers (ScopedTimer) for LOD update, draw traversal, and GPU submit
+- Frame time rolling average displayed in window title bar
+- Draw calls, culled chunks, triangle count, timer breakdown, and camera position in title bar
+- Console printf logging of per-frame stats every 0.5s
+- Vec4 struct with arithmetic operators for frustum plane math
+- Comprehensive comments on all functions and code sections
+
+Modified:
+- SPLIT_DISTANCE increased to PLANET_RADIUS * 10.0 for deeper near-surface detail
+- drawChunk() skips invisible subtrees via frustum test before recursing
+- update() checks visibility before splitting (avoids subdividing off-screen chunks)
+
 CHANGES TO IMPLEMENTATION (10-04-2026):
 ==========================
 

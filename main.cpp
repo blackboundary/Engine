@@ -1,8 +1,12 @@
 // Planet Renderer — LOD Sphere via Cube-Mapped Quadtree
 //
 // Renders a planet using SDL3 GPU API with adaptive quadtree LOD.
+// Each cube face is a quadtree that splits/merges based on camera distance
+// using exponential falloff and hysteresis to prevent LOD thrashing.
+// Frustum culling skips invisible chunks in both LOD update and draw.
+//
 // Free camera (WASD + mouse look, ESC to toggle mouse lock).
-// Player orbits planet center (arrow keys) for LOD reference.
+// Player orbits planet center (arrow keys) for visual reference.
 //
 // Controls: 0=fill, 1=wireframe, WASD=move, Space/Tab=up/down,
 //           Arrows=orbit player, ESC=toggle mouse lock
@@ -19,12 +23,20 @@
 int SCREEN_WIDTH = 1280;
 int SCREEN_HEIGHT = 720;
 
-// Math helpers (Vec2, Vec3, cross, normalize, Rodrigues rotation)
+// Math helpers — Vec2, Vec3, Vec4 types with operators, norms, normalize,
+// cross product, and Rodrigues rotation
 
 #define MATH_PI 3.14159265f
 
 struct Vec2 { float x, y; };
 struct Vec3 { float x, y, z; };
+struct Vec4 { float a, b, c, d; };  // also used for frustum planes (a,b,c = normal, d = offset)
+
+Vec4 operator+(const Vec4& a, const Vec4& b) { return {a.a + b.a, a.b + b.b, a.c + b.c, a.d + b.d}; }
+Vec4 operator-(const Vec4& a, const Vec4& b) { return {a.a - b.a, a.b - b.b, a.c - b.c, a.d - b.d}; }
+float operator*(const Vec4& a, const Vec4& b) { return a.a * b.a + a.b * b.b + a.c * b.c + a.d * b.d; }
+Vec4 operator*(const Vec4& v, float scalar) { return {v.a * scalar, v.b * scalar, v.c * scalar, v.d * scalar}; }
+Vec4 operator*(float scalar, const Vec4& v) { return v * scalar; }
 
 Vec3 operator+(const Vec3& a, const Vec3& b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
 Vec3 operator-(const Vec3& a, const Vec3& b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
@@ -57,6 +69,18 @@ void MATH_VEC3_NORMALIZE(Vec3* v){
     }
 }
 
+float MATH_VEC4_NORM_2(const Vec4& v) { return sqrtf(v * v); }
+
+void MATH_VEC4_NORMALIZE(Vec4* v){
+    float const len = MATH_VEC4_NORM_2(*v);
+    if (len > 0) {
+        v->a /= len;
+        v->b /= len;
+        v->c /= len;
+        v->d /= len;
+    }
+}
+
 Vec3 MATH_CROSS(const Vec3& a, const Vec3& b) {
     return {
         a.y * b.z - a.z * b.y,
@@ -77,15 +101,13 @@ void MATH_ROTATE_AROUND(Vec3* vectorToRotate, const Vec3& axis, float angle){
     };
 }
 
-// Rodrigues' rotation formula: rotate vector around axis by angle
-
 // Camera state (free camera using yaw/pitch angles)
 Vec3 planetCenter = {0, 0, 0};
-Vec3 cameraPos = {0, 0, 150.f};
-Vec3 playerPos = {0, 0, 60.f};
+Vec3 cameraPos = {0, 0, 5700.f};
+Vec3 playerPos = {0, 0, 6000.f};
 float playerOrbitYaw = 0.0f;
 float playerOrbitPitch = 0.0f;
-float playerOrbitRadius = 60.0f;
+float playerOrbitRadius = 6000.0f;
 float playerRadius = 2.0f;
 
 float cameraYaw   = MATH_PI;   // Start looking down -Z
@@ -97,11 +119,11 @@ Vec2 lastMousePos{0, 0};
 // Vertex uniform data pushed per draw call (std140 layout)
 struct VertexUBO
 {
-    float mvp[16];
-    float params[4];  // params[0] = radius
+    float mvp[16];           // model-view-projection matrix
+    float params[4];         // params[0] = radius, rest unused
 };
 
-// Derive forward/right/up vectors from yaw and pitch angles
+// Derive forward/right/up basis vectors from yaw and pitch angles
 void cameraFrame(float yaw, float pitch, Vec3* fwd, Vec3* right, Vec3* up)
 {
     fwd->x = cosf(pitch) * sinf(yaw);
@@ -114,7 +136,7 @@ void cameraFrame(float yaw, float pitch, Vec3* fwd, Vec3* right, Vec3* up)
     *up = MATH_CROSS(*right, *fwd);
 }
 
-// Build view matrix from camera basis (column-major, right-handed)
+// Build view matrix from camera position and basis vectors (column-major, right-handed)
 void buildViewMatrix(float* view, const Vec3& pos, const Vec3& fwd, const Vec3& up, const Vec3& right)
 {
     // Column-major layout: each column stores one component from each row vector
@@ -135,13 +157,13 @@ void MATH_MAT4_MUL(float* out, const float* a, const float* b)
         out[c * 4 + r] += a[k * 4 + r] * b[c * 4 + k];
 }
 
-// Build Model-View-Projection matrix with optional model translation
+// Build Model-View-Projection matrix (proj * view * model) with optional translation
 void buildMVP(float* m, float aspect, const Vec3& translation = {0,0,0})
 {
     float fov = 45.0f * MATH_PI / 180.0f;
     float f = 1.0f / tanf(fov * 0.5f);
-    float near = 0.1f;
-    float far = 1000.0f;
+    float near = 1.0f;
+    float far = 20000.0f;
 
     float proj[16]{};
     proj[0]  = f / aspect;
@@ -167,19 +189,19 @@ void buildMVP(float* m, float aspect, const Vec3& translation = {0,0,0})
     MATH_MAT4_MUL(m, proj, vm);
 }
 
-// Constants
+// Constants — planet geometry, LOD thresholds, camera/player speeds
 
-const int GRID = 16;
-const int MAX_LEVEL = 6;
-const float PLANET_RADIUS = 50.0f;
-const float SPLIT_DISTANCE = PLANET_RADIUS * 1.5f;
+const int GRID = 16;                             // vertices per chunk edge
+const int MAX_LEVEL = 10;                         // deepest quadtree subdivision
+const float PLANET_RADIUS = 5000.0f;              // world-space planet radius
+const float SPLIT_DISTANCE = PLANET_RADIUS * 10.0f; // base LOD split distance (halves per level)
 const int TARGET_FPS = 60;
 const double TARGET_FRAME_TIME = 1000.0 / TARGET_FPS;  // in milliseconds
-const float CAMERA_SPEED = 10.0f;  // units per second
-const float PLAYER_SPEED = 10.0f;  // units per second
-const float MOUSE_SENSITIVITY = 0.001f;  // radians per pixel
+const float CAMERA_SPEED = 100.0f;                // camera movement units per second
+const float PLAYER_SPEED = 500.0f;                // player orbit speed units per second
+const float MOUSE_SENSITIVITY = 0.001f;           // mouse look radians per pixel
 
-// GPU globals
+// GPU globals — device, pipelines, depth texture
 
 SDL_GPUDevice* device = nullptr;
 SDL_GPUGraphicsPipeline* fillPipeline = nullptr;
@@ -188,7 +210,7 @@ SDL_GPUGraphicsPipeline* pipeline = nullptr;
 SDL_GPUBuffer* cameraBuffer = nullptr;
 SDL_GPUTexture* depthTexture = nullptr;
 
-// Mesh (CPU vertices/indices + GPU VBO/IBO)
+// Mesh — CPU-side vertex/index data paired with GPU buffers
 
 struct Vertex
 {
@@ -204,7 +226,7 @@ struct Mesh
     SDL_GPUBuffer* ibo = nullptr;   // GPU index buffer
 };
 
-// Cube faces — 6 faces parameterized by (u,v) in [-1,1]²
+// Cube faces — 6 axis-aligned faces parameterized by (u,v) in [-1,1]²
 
 enum Face
 {
@@ -256,7 +278,7 @@ struct Chunk
     }
 };
 
-// Generate a GRID×GRID quad mesh for a chunk's UV region
+// Generate a GRID×GRID quad mesh for a chunk's UV region on the unit cube
 
 Mesh generateMesh(Chunk* c)
 {
@@ -293,7 +315,7 @@ Mesh generateMesh(Chunk* c)
     return m;
 }
 
-// Upload mesh to GPU via staging transfer buffers
+// Upload mesh vertex and index data to GPU via staging transfer buffers
 
 void uploadMesh(Mesh& mesh)
 {
@@ -405,32 +427,88 @@ void uploadMesh(Mesh& mesh)
     SDL_ReleaseGPUTransferBuffer(device, iboTransfer);
 }
 
-// LOD — distance-based split/merge threshold
+// LOD helpers — map chunk UV to sphere surface, compute bounding volumes
 
+// Project a cube-face UV point onto the planet sphere surface
+Vec3 cubeToSphere(Face face, float u, float v)
+{
+    Vec3 p = faceToCube(face, u, v);
+    float len = MATH_VEC3_NORM_2(p);
+    return {
+        p.x / len * PLANET_RADIUS + planetCenter.x,
+        p.y / len * PLANET_RADIUS + planetCenter.y,
+        p.z / len * PLANET_RADIUS + planetCenter.z
+    };
+}
+
+// Compute the world-space center of a chunk on the sphere surface
 Vec3 chunkCenter(Chunk* c)
 {
     float u = (c->u0 + c->u1) * 0.5f;
     float v = (c->v0 + c->v1) * 0.5f;
-
-    Vec3 p = faceToCube(c->face, u, v);
-    float len = MATH_VEC3_NORM_2(p);
-    // Scale from unit-cube surface to planet radius (matches shader RADIUS)
-    Vec3 center = {p.x / len * PLANET_RADIUS, p.y / len * PLANET_RADIUS, p.z / len * PLANET_RADIUS};
-    
-    // Return position relative to planetCenter
-    return {planetCenter.x + center.x, planetCenter.y + center.y, planetCenter.z + center.z};
+    return cubeToSphere(c->face, u, v);
 }
 
+// Compute the bounding sphere radius of a chunk (max corner distance from center)
+float chunkBoundingRadius(Chunk* c)
+{
+    Vec3 center = chunkCenter(c);
+    Vec3 corners[4] = {
+        cubeToSphere(c->face, c->u0, c->v0),
+        cubeToSphere(c->face, c->u1, c->v0),
+        cubeToSphere(c->face, c->u0, c->v1),
+        cubeToSphere(c->face, c->u1, c->v1)
+    };
+    float maxDist = 0.0f;
+    for (int i = 0; i < 4; i++)
+    {
+        float d = MATH_VEC3_NORM_2(corners[i] - center);
+        if (d > maxDist) maxDist = d;
+    }
+    return maxDist;
+}
+
+// Test chunk bounding sphere against all 6 frustum planes (returns false if fully outside)
+bool isChunkVisible(Chunk* c, const Vec4* planes)
+{
+    Vec3 center = chunkCenter(c);
+    float radius = chunkBoundingRadius(c);
+    for (int i = 0; i < 6; i++)
+    {
+        float dist = planes[i].a * center.x + planes[i].b * center.y + planes[i].c * center.z + planes[i].d;
+        if (dist < -radius)
+            return false;
+    }
+    return true;
+}
+
+// LOD split/merge decisions — exponential distance falloff with hysteresis.
+// Split distance halves per level: SPLIT_DISTANCE / (1 << level).
+// Merge triggers 30% farther than split to prevent thrashing.
+
+const float MERGE_HYSTERESIS = 1.3f;
+
+// Returns true if chunk should subdivide (camera is close enough)
 bool shouldSplit(Chunk* c)
 {
     Vec3 center = chunkCenter(c);
-    float dist = MATH_VEC3_NORM_2(center - playerPos);
+    float dist = MATH_VEC3_NORM_2(center - cameraPos);
 
-    return dist < SPLIT_DISTANCE / (c->level + 1)
+    return dist < SPLIT_DISTANCE / (1 << c->level)
         && c->level < MAX_LEVEL;
 }
 
-// Quadtree split/merge/update
+// Returns true if chunk children should collapse back (camera moved far enough away)
+bool shouldMerge(Chunk* c)
+{
+    Vec3 center = chunkCenter(c);
+    float dist = MATH_VEC3_NORM_2(center - cameraPos);
+
+    return dist >= (SPLIT_DISTANCE / (1 << c->level)) * MERGE_HYSTERESIS
+        || c->level >= MAX_LEVEL;
+}
+
+// Quadtree split — create 4 children by bisecting UV range, generate and upload meshes
 
 void split(Chunk* c)
 {
@@ -451,6 +529,7 @@ void split(Chunk* c)
     c->isLeaf = false;
 }
 
+// Quadtree merge — delete all 4 children and become a leaf again
 void merge(Chunk* c)
 {
     for (int i = 0; i < 4; i++)
@@ -461,32 +540,45 @@ void merge(Chunk* c)
     c->isLeaf = true;
 }
 
+Vec4 g_frustumPlanes[6];  // cached frustum planes for current frame
+
+// Recursive LOD update — split, merge, or hold based on distance + hysteresis + visibility
 void update(Chunk* c)
 {
-    if (shouldSplit(c))
+    if (shouldSplit(c) && isChunkVisible(c, g_frustumPlanes))
     {
         if (c->isLeaf) split(c);
 
         for (int i = 0; i < 4; i++)
             update(c->children[i]);
     }
+    else if (c->isLeaf)
+    {
+        // Already a leaf, nothing to do
+    }
+    else if (shouldMerge(c) || !isChunkVisible(c, g_frustumPlanes))
+    {
+        merge(c);
+    }
     else
     {
-        if (!c->isLeaf)
-            merge(c);
+        // In the hysteresis band — keep existing children, keep updating them
+        for (int i = 0; i < 4; i++)
+            update(c->children[i]);
     }
 }
 
 // Drawing — bind VBO/IBO and issue indexed draw calls
 
-int g_drawCalls = 0;
-int g_triCount  = 0;
+int g_drawCalls = 0;   // draw calls this frame
+int g_triCount  = 0;   // triangles this frame
+int g_cullCount = 0;   // chunks culled by frustum this frame
 
-// Scoped CPU timers — writes elapsed ms to a target variable on destruction
+// Scoped CPU timers — RAII, writes elapsed ms to a target variable on destruction
 
-float g_timeUpdateMs = 0.0f;
-float g_timeDrawMs   = 0.0f;
-float g_timeSubmitMs = 0.0f;
+float g_timeUpdateMs = 0.0f;   // LOD update time
+float g_timeDrawMs   = 0.0f;   // draw traversal time
+float g_timeSubmitMs = 0.0f;   // GPU command submit time
 
 struct ScopedTimer {
     float* target;
@@ -498,6 +590,9 @@ struct ScopedTimer {
     }
 };
 
+void extractFrustumPlanes(float* mvp, Vec4* planes);
+
+// Bind a mesh's VBO/IBO and issue one indexed draw call
 void drawMesh(SDL_GPURenderPass* pass, const Mesh& mesh)
 {
     if (mesh.vbo == nullptr || mesh.ibo == nullptr)
@@ -526,8 +621,16 @@ void drawMesh(SDL_GPURenderPass* pass, const Mesh& mesh)
     g_triCount += static_cast<int>(mesh.indices.size()) / 3;
 }
 
+
+// Recursively draw a chunk's leaf nodes, skipping frustum-culled subtrees
 void drawChunk(SDL_GPURenderPass* pass, Chunk* c)
 {
+    if (!isChunkVisible(c, g_frustumPlanes))
+    {
+        g_cullCount++;
+        return;
+    }
+
     if (!c->isLeaf)
     {
         for (int i = 0; i < 4; i++)
@@ -538,10 +641,11 @@ void drawChunk(SDL_GPURenderPass* pass, Chunk* c)
     drawMesh(pass, c->mesh);
 }
 
-// Planet — 6 root chunks (one per cube face), LOD update, draw
+// Planet system — 6 root chunks (one per cube face), LOD update, draw
 
-std::vector<Chunk*> roots;
+std::vector<Chunk*> roots;  // one root chunk per cube face
 
+// Create 6 root chunks covering the full [-1,1]² UV range of each cube face
 void initPlanet()
 {
     for (int i = 0; i < 6; i++)
@@ -553,13 +657,14 @@ void initPlanet()
     }
 }
 
+// Run LOD update on all root chunks (split/merge based on camera distance)
 void updatePlanet()
 {
     for (auto r : roots)
         update(r);
 }
 
-// Bind pipeline, push planet MVP, draw all root chunks
+// Bind pipeline, push planet MVP uniform, extract frustum planes, draw all chunks
 void drawPlanet(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, float aspect)
 {
     if (pipeline == nullptr)
@@ -569,6 +674,7 @@ void drawPlanet(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, float aspect
 
     VertexUBO ubo;
     buildMVP(ubo.mvp, aspect);
+    extractFrustumPlanes(ubo.mvp, g_frustumPlanes);
     ubo.params[0] = PLANET_RADIUS;
     ubo.params[1] = 0.0f;
     ubo.params[2] = 0.0f;
@@ -579,11 +685,11 @@ void drawPlanet(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, float aspect
         drawChunk(pass, r);
 }
 
-// Player — small sphere rendered at playerPos for visual debugging
+// Player — small cube-sphere rendered at playerPos for visual reference
 
 Mesh playerMesh;
 
-// Generate a cube-sphere mesh with given segment count per face
+// Generate a unit cube-sphere mesh (6 faces × segments² quads), used for player marker
 Mesh generateSphereMesh(int segments)
 {
     Mesh m;
@@ -613,12 +719,14 @@ Mesh generateSphereMesh(int segments)
     return m;
 }
 
+// Create and upload the player sphere mesh
 void initPlayer()
 {
     playerMesh = generateSphereMesh(8);
     uploadMesh(playerMesh);
 }
 
+// Build player MVP (translated to playerPos) and draw
 void drawPlayer(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, float aspect)
 {
     if (pipeline == nullptr)
@@ -634,7 +742,7 @@ void drawPlayer(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, float aspect
     drawMesh(pass, playerMesh);
 }
 
-// Load a pre-compiled SPIR-V shader from disk
+// Load a pre-compiled SPIR-V shader from disk and create an SDL GPU shader object
 
 SDL_GPUShader* loadShader(const char* path, SDL_GPUShaderStage stage, Uint32 numUniformBuffers = 0)
 {
@@ -744,7 +852,7 @@ bool createPipelines(SDL_GPUTextureFormat format)
     return true;
 }
 
-// Recreate depth texture when window is resized
+// Recreate depth texture to match new window dimensions on resize
 void updateDepthTextureUponWindowResize(SDL_GPUTexture** depthTexture, 
     SDL_GPUDevice* const device, 
     SDL_Window* window, 
@@ -771,7 +879,65 @@ void updateDepthTextureUponWindowResize(SDL_GPUTexture** depthTexture,
         *depthTexture = SDL_CreateGPUTexture(device, &depthInfo);
 }
 
-// Main — init SDL, GPU device, pipelines, planet, player; run loop; cleanup
+// Extract 6 frustum planes from MVP matrix (Gribb/Hartmann method)
+// Each plane is normalized by its 3D normal length for correct distance tests
+
+void extractFrustumPlanes(float* mvp, Vec4* planes)
+{
+    // Left plane
+    planes[0].a = mvp[3] + mvp[0];
+    planes[0].b = mvp[7] + mvp[4];
+    planes[0].c = mvp[11] + mvp[8];
+    planes[0].d = mvp[15] + mvp[12];
+
+    // Right plane
+    planes[1].a = mvp[3] - mvp[0];
+    planes[1].b = mvp[7] - mvp[4];
+    planes[1].c = mvp[11] - mvp[8];
+    planes[1].d = mvp[15] - mvp[12];
+
+    // Bottom plane
+    planes[2].a = mvp[3] + mvp[1];
+    planes[2].b = mvp[7] + mvp[5];
+    planes[2].c = mvp[11] + mvp[9];
+    planes[2].d = mvp[15] + mvp[13];
+
+    // Top plane
+    planes[3].a = mvp[3] - mvp[1];
+    planes[3].b = mvp[7] - mvp[5];
+    planes[3].c = mvp[11] - mvp[9];
+    planes[3].d = mvp[15] - mvp[13];
+
+    // Near plane
+    planes[4].a = mvp[3] + mvp[2];
+    planes[4].b = mvp[7] + mvp[6];
+    planes[4].c = mvp[11] + mvp[10];
+    planes[4].d = mvp[15] + mvp[14];
+
+    // Far plane
+    planes[5].a = mvp[3] - mvp[2];
+    planes[5].b = mvp[7] - mvp[6];
+    planes[5].c = mvp[11] - mvp[10];
+    planes[5].d = mvp[15] - mvp[14];
+
+    // Normalize planes
+    for (int i = 0; i < 6; i++)
+    {
+        float const length = sqrtf(planes[i].a * planes[i].a 
+            + planes[i].b * planes[i].b 
+            + planes[i].c * planes[i].c);
+        if (length > 0)
+        {
+            planes[i].a /= length;
+            planes[i].b /= length;
+            planes[i].c /= length;
+            planes[i].d /= length;
+        }
+    }
+}  
+
+// Main — init SDL3 + GPU device, create pipelines, init planet & player,
+// run the main loop (input → LOD update → render → submit), cleanup on exit
 
 int main(int argc, char** argv)
 {
@@ -861,7 +1027,7 @@ int main(int argc, char** argv)
     double titleAccum = 0.0;
     int    titleFrames = 0;
     double titleAvgMs = 0.0;
-    char   titleBuf[128];
+    char   titleBuf[256];
     
     // Enable relative mouse mode: hides cursor, locks to window, reports raw deltas
     SDL_SetWindowRelativeMouseMode(window, true);
@@ -878,6 +1044,7 @@ int main(int argc, char** argv)
         // Reset per-frame stats
         g_drawCalls = 0;
         g_triCount  = 0;
+        g_cullCount = 0;
 
         // Update mouse and apply camera rotation (relative mode gives raw deltas)
         float dx, dy;
@@ -995,6 +1162,13 @@ int main(int argc, char** argv)
             cosf(playerOrbitPitch) * cosf(playerOrbitYaw) * playerOrbitRadius
         };
 
+        // Extract frustum planes before LOD update so invisible chunks aren't split
+        {
+            float mvp[16];
+            buildMVP(mvp, static_cast<float>(SCREEN_WIDTH) / static_cast<float>(SCREEN_HEIGHT));
+            extractFrustumPlanes(mvp, g_frustumPlanes);
+        }
+
         {
         ScopedTimer _t(&g_timeUpdateMs);
         updatePlanet();
@@ -1069,11 +1243,16 @@ int main(int argc, char** argv)
         {
             titleAvgMs = titleAccum / titleFrames;
             std::snprintf(titleBuf, sizeof(titleBuf),
-                "Planet | %.1f ms | %d FPS | %d draws | %d tris | lod %.2f draw %.2f sub %.2f ms",
+                "Planet | %.1f ms | %d FPS | %d draws | %d culled | %d tris | lod %.2f draw %.2f sub %.2f ms | cam (%.0f, %.0f, %.0f)",
                 titleAvgMs, static_cast<int>(1000.0 / titleAvgMs),
-                g_drawCalls, g_triCount,
-                g_timeUpdateMs, g_timeDrawMs, g_timeSubmitMs);
+                g_drawCalls, g_cullCount, g_triCount,
+                g_timeUpdateMs, g_timeDrawMs, g_timeSubmitMs,
+                cameraPos.x, cameraPos.y, cameraPos.z);
             SDL_SetWindowTitle(window, titleBuf);
+            std::printf("draws=%d culled=%d tris=%d lod=%.2f draw=%.2f sub=%.2f cam=(%.0f,%.0f,%.0f)\n",
+                g_drawCalls, g_cullCount, g_triCount,
+                g_timeUpdateMs, g_timeDrawMs, g_timeSubmitMs,
+                cameraPos.x, cameraPos.y, cameraPos.z);
             titleAccum = 0.0;
             titleFrames = 0;
         }
