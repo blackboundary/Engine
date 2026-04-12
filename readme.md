@@ -20,7 +20,13 @@ Added:
 - g_cullCount tracks chunks culled per frame
 - Exponential LOD split distance: SPLIT_DISTANCE / (1 << level) instead of linear / (level+1)
 - Hysteresis for LOD transitions: merge triggers 30% farther than split (MERGE_HYSTERESIS = 1.3)
-- shouldMerge() function with separate threshold from shouldSplit()
+- shouldMerge() function with separate threshold from shouldSplit().
+  Without hysteresis, split and merge trigger at the same distance, so a camera
+  sitting on the boundary causes the chunk to split → merge → split every frame
+  ("thrashing"). With MERGE_HYSTERESIS = 1.3 the merge distance is 30% farther
+  than split. For example at level 3: split when camera < 6250, merge when
+  camera ≥ 8125 (6250 × 1.3). Between those distances, update() keeps whatever
+  state the chunk is already in (the "hysteresis band").
 - update() now has three-way logic: split if close, merge if far, hold in hysteresis band
 - Scoped CPU timers (ScopedTimer) for LOD update, draw traversal, and GPU submit
 - Frame time rolling average displayed in window title bar
@@ -28,6 +34,36 @@ Added:
 - Console printf logging of per-frame stats every 0.5s
 - Vec4 struct with arithmetic operators for frustum plane math
 - Comprehensive comments on all functions and code sections
+- 6DOF camera system replacing Euler angles (yaw/pitch/roll) with persistent
+  basis vectors (cameraFwd, cameraRight, cameraUp). Q/E keys roll the camera.
+  
+  WHY THIS WAS NEEDED: The previous Euler angle camera stored yaw, pitch, and
+  roll as three independent floats, then reconstructed fwd/right/up each frame
+  from those angles. The problem is that Euler angles are always applied in a
+  fixed order relative to world axes: yaw rotates around world-Y, pitch around
+  the resulting X, and roll around the resulting Z. When the camera was rolled
+  (e.g. 45° right), mouse movement still modified world-yaw and world-pitch,
+  so "mouse up" always pitched toward world-up instead of the camera's own
+  rolled-up direction.
+  
+  Remapping mouse deltas by the roll angle was attempted but only partially
+  worked — it corrected small rolls but drifted and broke down at larger
+  angles because Euler angles fundamentally cannot represent arbitrary
+  orientations without gimbal lock artifacts.
+  
+  The fix stores the camera orientation as three persistent unit vectors
+  (fwd, right, up) and applies rotations incrementally using Rodrigues'
+  rotation formula directly around the camera's own axes:
+    - Mouse dx → rotates fwd and right around cameraUp (yaw in camera space)
+    - Mouse dy → rotates fwd and up around cameraRight (pitch in camera space)
+    - Q/E keys → rotates right and up around cameraFwd (roll in camera space)
+  
+  Since each rotation happens around the camera's current axes (not world
+  axes), mouse input always moves in the direction the camera is actually
+  facing, regardless of roll. The basis is re-orthonormalized every frame
+  via cross products to prevent floating-point drift from accumulating.
+  This is the standard approach for space game cameras (6 degrees of freedom,
+  no gimbal lock).
 
 Modified:
 - SPLIT_DISTANCE increased to PLANET_RADIUS * 10.0 for deeper near-surface detail

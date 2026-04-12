@@ -101,20 +101,20 @@ void MATH_ROTATE_AROUND(Vec3* vectorToRotate, const Vec3& axis, float angle){
     };
 }
 
-// Camera state (free camera using yaw/pitch angles)
+// Camera state — 6DOF free camera stored as persistent basis vectors.
+// Mouse rotates around camera's own right (pitch) and up (yaw) axes.
+// Q/E rotates around fwd axis (roll). No gimbal lock.
 Vec3 planetCenter = {0, 0, 0};
 Vec3 cameraPos = {0, 0, 5700.f};
+Vec3 cameraFwd   = {0, 0, -1};   // initial: looking down -Z
+Vec3 cameraRight = {1, 0, 0};
+Vec3 cameraUp    = {0, 1, 0};
+
 Vec3 playerPos = {0, 0, 6000.f};
 float playerOrbitYaw = 0.0f;
 float playerOrbitPitch = 0.0f;
 float playerOrbitRadius = 6000.0f;
 float playerRadius = 2.0f;
-
-float cameraYaw   = MATH_PI;   // Start looking down -Z
-float cameraPitch = 0.0f;
-
-float mouseX = 0, mouseY = 0;
-Vec2 lastMousePos{0, 0};
 
 // Vertex uniform data pushed per draw call (std140 layout)
 struct VertexUBO
@@ -123,18 +123,7 @@ struct VertexUBO
     float params[4];         // params[0] = radius, rest unused
 };
 
-// Derive forward/right/up basis vectors from yaw and pitch angles
-void cameraFrame(float yaw, float pitch, Vec3* fwd, Vec3* right, Vec3* up)
-{
-    fwd->x = cosf(pitch) * sinf(yaw);
-    fwd->y = sinf(pitch);
-    fwd->z = cosf(pitch) * cosf(yaw);
-
-    Vec3 worldUp = {0, 1, 0};
-    *right = MATH_CROSS(*fwd, worldUp);
-    MATH_VEC3_NORMALIZE(right);
-    *up = MATH_CROSS(*right, *fwd);
-}
+const float ROLL_SPEED = 2.0f;  // radians per second
 
 // Build view matrix from camera position and basis vectors (column-major, right-handed)
 void buildViewMatrix(float* view, const Vec3& pos, const Vec3& fwd, const Vec3& up, const Vec3& right)
@@ -172,11 +161,8 @@ void buildMVP(float* m, float aspect, const Vec3& translation = {0,0,0})
     proj[11] = -1.0f;
     proj[14] = (near * far) / (near - far);
 
-    Vec3 fwd, right, up;
-    cameraFrame(cameraYaw, cameraPitch, &fwd, &right, &up);
-
     float view[16]{};
-    buildViewMatrix(view, cameraPos, fwd, up, right);
+    buildViewMatrix(view, cameraPos, cameraFwd, cameraUp, cameraRight);
 
     // Model matrix = translation
     float model[16]{};
@@ -1014,7 +1000,7 @@ int main(int argc, char** argv)
 
     bool running = true;
     bool mouseLocked = true;
-    bool keyW = false, keyS = false, keyA = false, keyD = false;
+    bool keyW = false, keyS = false, keyA = false, keyD = false, keyQ = false, keyE = false;
     bool keySpace = false, keyTab = false;
     bool keyNorth = false, keySouth = false, keyEast = false, keyWest = false;
 
@@ -1052,13 +1038,15 @@ int main(int argc, char** argv)
 
         if (mouseLocked)
         {
-            cameraYaw   -= dx * MOUSE_SENSITIVITY;
-            cameraPitch -= dy * MOUSE_SENSITIVITY;
+            // Yaw: rotate fwd and right around camera's own up axis
+            float yawAngle = -dx * MOUSE_SENSITIVITY;
+            MATH_ROTATE_AROUND(&cameraFwd, cameraUp, yawAngle);
+            MATH_ROTATE_AROUND(&cameraRight, cameraUp, yawAngle);
 
-        // Clamp pitch to prevent flipping
-        float pitchLimit = MATH_PI * 0.49f;
-        if (cameraPitch >  pitchLimit) cameraPitch =  pitchLimit;
-        if (cameraPitch < -pitchLimit) cameraPitch = -pitchLimit;
+            // Pitch: rotate fwd and up around camera's own right axis
+            float pitchAngle = -dy * MOUSE_SENSITIVITY;
+            MATH_ROTATE_AROUND(&cameraFwd, cameraRight, pitchAngle);
+            MATH_ROTATE_AROUND(&cameraUp, cameraRight, pitchAngle);
         }
 
 
@@ -1100,6 +1088,10 @@ int main(int argc, char** argv)
                         keySpace = true;
                     else if (e.key.key == SDLK_TAB)
                         keyTab = true;
+                    else if (e.key.key == SDLK_Q) 
+                        keyQ = true;
+                    else if (e.key.key == SDLK_E)
+                        keyE = true;
                 }
             }
             else if (e.type == SDL_EVENT_KEY_UP)
@@ -1124,22 +1116,39 @@ int main(int argc, char** argv)
                     keySpace = false;
                 else if (e.key.key == SDLK_TAB)
                     keyTab = false;
+                else if (e.key.key == SDLK_Q)
+                    keyQ = false;
+                else if (e.key.key == SDLK_E)
+                    keyE = false;
             }
         }
 
-        // Compute camera frame for movement
-        Vec3 fwd, right, up;
-        cameraFrame(cameraYaw, cameraPitch, &fwd, &right, &up);
+        // Roll: rotate up and right around camera's own fwd axis
+        if (keyQ || keyE)
+        {
+            float rollAngle = 0.0f;
+            if (keyQ) rollAngle -= ROLL_SPEED * static_cast<float>(dtSeconds);
+            if (keyE) rollAngle += ROLL_SPEED * static_cast<float>(dtSeconds);
+            MATH_ROTATE_AROUND(&cameraRight, cameraFwd, rollAngle);
+            MATH_ROTATE_AROUND(&cameraUp, cameraFwd, rollAngle);
+        }
+
+        // Re-orthonormalize basis to prevent drift from accumulated rotations
+        MATH_VEC3_NORMALIZE(&cameraFwd);
+        cameraRight = MATH_CROSS(cameraFwd, cameraUp);
+        MATH_VEC3_NORMALIZE(&cameraRight);
+        cameraUp = MATH_CROSS(cameraRight, cameraFwd);
+        MATH_VEC3_NORMALIZE(&cameraUp);
 
         // Update camera velocity based on held keys (camera frame movement)
         Vec3 velocity = {0, 0, 0};
         
-        if (keyW) velocity = velocity + fwd * CAMERA_SPEED;
-        if (keyS) velocity = velocity + fwd * (-CAMERA_SPEED);
-        if (keyD) velocity = velocity + right * CAMERA_SPEED;
-        if (keyA) velocity = velocity + right * (-CAMERA_SPEED);
-        if (keySpace) velocity = velocity + up * CAMERA_SPEED;
-        if (keyTab) velocity = velocity + up * (-CAMERA_SPEED);
+        if (keyW) velocity = velocity + cameraFwd * CAMERA_SPEED;
+        if (keyS) velocity = velocity + cameraFwd * (-CAMERA_SPEED);
+        if (keyD) velocity = velocity + cameraRight * CAMERA_SPEED;
+        if (keyA) velocity = velocity + cameraRight * (-CAMERA_SPEED);
+        if (keySpace) velocity = velocity + cameraUp * CAMERA_SPEED;
+        if (keyTab) velocity = velocity + cameraUp * (-CAMERA_SPEED);
         
         // Clamp velocity magnitude
         float velocityMagnitude = MATH_VEC3_NORM_2(velocity);
@@ -1253,6 +1262,8 @@ int main(int argc, char** argv)
                 g_drawCalls, g_cullCount, g_triCount,
                 g_timeUpdateMs, g_timeDrawMs, g_timeSubmitMs,
                 cameraPos.x, cameraPos.y, cameraPos.z);
+            std::printf("  fwd=(%.3f,%.3f,%.3f) up=(%.3f,%.3f,%.3f) right=(%.3f,%.3f,%.3f)\n",
+                cameraFwd.x, cameraFwd.y, cameraFwd.z, cameraUp.x, cameraUp.y, cameraUp.z, cameraRight.x, cameraRight.y, cameraRight.z);
             titleAccum = 0.0;
             titleFrames = 0;
         }
