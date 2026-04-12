@@ -922,6 +922,61 @@ void extractFrustumPlanes(float* mvp, Vec4* planes)
     }
 }  
 
+// Print ASCII compass showing camera heading relative to planet surface.
+// Projects cameraFwd onto the tangent plane at the camera's position, then
+// decomposes into north (toward +Y pole) and east components to get a heading.
+void printCompass()
+{
+    Vec3 radial = cameraPos - planetCenter;
+    float rlen = MATH_VEC3_NORM_2(radial);
+    if (rlen < 0.001f) return;
+    Vec3 up = radial * (1.0f / rlen);
+
+    // Tangent-plane north: project world-Y onto surface tangent plane
+    Vec3 worldY = {0, 1, 0};
+    float d = worldY * up;
+    Vec3 north = worldY - up * d;
+    float nlen = MATH_VEC3_NORM_2(north);
+    if (nlen < 0.001f) { std::printf("  compass: at pole\n"); return; }
+    north = north * (1.0f / nlen);
+
+    // East via right-hand rule: cross(north, radial_up)
+    Vec3 east = MATH_CROSS(north, up);
+
+    // Project camera forward onto tangent plane
+    float fdu = cameraFwd * up;
+    Vec3 proj = cameraFwd - up * fdu;
+    float plen = MATH_VEC3_NORM_2(proj);
+    if (plen < 0.001f) { std::printf("  compass: looking radially\n"); return; }
+    proj = proj * (1.0f / plen);
+
+    float hn = proj * north;
+    float he = proj * east;
+    float heading = atan2f(he, hn) * 180.0f / MATH_PI;
+    if (heading < 0) heading += 360.0f;
+
+    int s = (int)((heading + 22.5f) / 45.0f) % 8;
+    const char* dirs[] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+
+    // 5-line ASCII compass (13 chars wide)
+    // Labels at cardinal positions, dots at intercardinals
+    // * placed between center and heading direction
+    char g[5][14];
+    std::strcpy(g[0], "      N      ");
+    std::strcpy(g[1], "   .     .   ");
+    std::strcpy(g[2], " W    +    E ");
+    std::strcpy(g[3], "   .     .   ");
+    std::strcpy(g[4], "      S      ");
+
+    static const int mr[] = {1, 1, 2, 3, 3, 3, 2, 1};
+    static const int mc[] = {6, 9, 8, 9, 6, 3, 4, 3};
+    g[mr[s]][mc[s]] = '*';
+
+    std::printf("  compass: %s (%.0f deg)\n", dirs[s], heading);
+    for (int r = 0; r < 5; r++)
+        std::printf("  %s\n", g[r]);
+}
+
 // Main — init SDL3 + GPU device, create pipelines, init planet & player,
 // run the main loop (input → LOD update → render → submit), cleanup on exit
 
@@ -1262,8 +1317,9 @@ int main(int argc, char** argv)
                 g_drawCalls, g_cullCount, g_triCount,
                 g_timeUpdateMs, g_timeDrawMs, g_timeSubmitMs,
                 cameraPos.x, cameraPos.y, cameraPos.z);
-            std::printf("  fwd=(%.3f,%.3f,%.3f) up=(%.3f,%.3f,%.3f) right=(%.3f,%.3f,%.3f)\n",
-                cameraFwd.x, cameraFwd.y, cameraFwd.z, cameraUp.x, cameraUp.y, cameraUp.z, cameraRight.x, cameraRight.y, cameraRight.z);
+            //std::printf("  fwd=(%.3f,%.3f,%.3f) up=(%.3f,%.3f,%.3f) right=(%.3f,%.3f,%.3f)\n",
+            //    cameraFwd.x, cameraFwd.y, cameraFwd.z, cameraUp.x, cameraUp.y, cameraUp.z, cameraRight.x, cameraRight.y, cameraRight.z);
+            printCompass();
             titleAccum = 0.0;
             titleFrames = 0;
         }
