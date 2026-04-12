@@ -479,6 +479,25 @@ void update(Chunk* c)
 
 // Drawing — bind VBO/IBO and issue indexed draw calls
 
+int g_drawCalls = 0;
+int g_triCount  = 0;
+
+// Scoped CPU timers — writes elapsed ms to a target variable on destruction
+
+float g_timeUpdateMs = 0.0f;
+float g_timeDrawMs   = 0.0f;
+float g_timeSubmitMs = 0.0f;
+
+struct ScopedTimer {
+    float* target;
+    uint64_t start;
+    ScopedTimer(float* t) : target(t), start(SDL_GetPerformanceCounter()) {}
+    ~ScopedTimer() {
+        uint64_t end = SDL_GetPerformanceCounter();
+        *target = static_cast<float>(end - start) / static_cast<float>(SDL_GetPerformanceFrequency()) * 1000.0f;
+    }
+};
+
 void drawMesh(SDL_GPURenderPass* pass, const Mesh& mesh)
 {
     if (mesh.vbo == nullptr || mesh.ibo == nullptr)
@@ -502,6 +521,9 @@ void drawMesh(SDL_GPURenderPass* pass, const Mesh& mesh)
         1,
         0, 0, 0
     );
+
+    g_drawCalls++;
+    g_triCount += static_cast<int>(mesh.indices.size()) / 3;
 }
 
 void drawChunk(SDL_GPURenderPass* pass, Chunk* c)
@@ -834,6 +856,12 @@ int main(int argc, char** argv)
     uint64_t lastTime = 0;
     uint64_t frameStartTime = 0;
     double dt = 0;
+
+    // Frame-time profiling (updated in title bar every 0.5s)
+    double titleAccum = 0.0;
+    int    titleFrames = 0;
+    double titleAvgMs = 0.0;
+    char   titleBuf[128];
     
     // Enable relative mouse mode: hides cursor, locks to window, reports raw deltas
     SDL_SetWindowRelativeMouseMode(window, true);
@@ -847,8 +875,9 @@ int main(int argc, char** argv)
         dt = static_cast<double>((currentTime - lastTime) * 1000 / SDL_GetPerformanceFrequency()); // delta time in seconds
         double dtSeconds = dt / 1000.0;
 
-        double const fps =  static_cast<double>(1000 / dt);
-        printf("\rFPS: %.4f", fps);
+        // Reset per-frame stats
+        g_drawCalls = 0;
+        g_triCount  = 0;
 
         // Update mouse and apply camera rotation (relative mode gives raw deltas)
         float dx, dy;
@@ -966,7 +995,10 @@ int main(int argc, char** argv)
             cosf(playerOrbitPitch) * cosf(playerOrbitYaw) * playerOrbitRadius
         };
 
+        {
+        ScopedTimer _t(&g_timeUpdateMs);
         updatePlanet();
+        }
 
         SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device);
         if (cmd == nullptr)
@@ -1013,15 +1045,37 @@ int main(int argc, char** argv)
             break;
         }
 
+        {
+        ScopedTimer _t(&g_timeDrawMs);
         drawPlanet(pass, cmd, static_cast<float>(SCREEN_WIDTH) / static_cast<float>(SCREEN_HEIGHT));
         drawPlayer(pass, cmd, static_cast<float>(SCREEN_WIDTH) / static_cast<float>(SCREEN_HEIGHT));
+        }
 
         SDL_EndGPURenderPass(pass);
 
+        {
+        ScopedTimer _t(&g_timeSubmitMs);
         if (!SDL_SubmitGPUCommandBuffer(cmd))
         {
             std::fprintf(stderr, "SDL_SubmitGPUCommandBuffer failed: %s\n", SDL_GetError());
             break;
+        }
+        }
+
+        // Update title-bar display (after drawing so counters are populated)
+        titleAccum += dt;
+        titleFrames++;
+        if (titleAccum >= 500.0)
+        {
+            titleAvgMs = titleAccum / titleFrames;
+            std::snprintf(titleBuf, sizeof(titleBuf),
+                "Planet | %.1f ms | %d FPS | %d draws | %d tris | lod %.2f draw %.2f sub %.2f ms",
+                titleAvgMs, static_cast<int>(1000.0 / titleAvgMs),
+                g_drawCalls, g_triCount,
+                g_timeUpdateMs, g_timeDrawMs, g_timeSubmitMs);
+            SDL_SetWindowTitle(window, titleBuf);
+            titleAccum = 0.0;
+            titleFrames = 0;
         }
 
         // Frame rate cap
