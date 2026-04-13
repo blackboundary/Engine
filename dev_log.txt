@@ -1,5 +1,154 @@
 Dev log:
 
+CHANGES TO IMPLEMENTATION (13-04-2026, part 2):
+==========================
+
+Added:
+- Edge skirts to hide LOD cracks between chunks at different subdivision levels
+  - SKIRT_DEPTH = MAX_HEIGHT * 2.0 (enough to cover any terrain height difference)
+  - For each of the 4 edges of a chunk, generateMesh() duplicates the edge
+    vertices and pushes the copies inward toward the planet center along the
+    radial direction by SKIRT_DEPTH. A triangle strip connects the original
+    edge to the dropped skirt, forming a "wall" that fills any gap.
+  - Skirt vertices copy normals from their parent edge vertices so lighting
+    is consistent.
+  - MOTIVATION: When two adjacent chunks have different LOD levels, their shared
+    edge has different vertex counts, creating T-junctions (visible cracks).
+    Skirts are the simplest fix — they are invisible from above (they hang
+    below the surface) and fill the gap from any viewing angle. Alternatives
+    considered: restricted quadtree (complex), GPU tessellation (API-dependent),
+    geomorphing (smooth but doesn't fully close gaps).
+
+- Per-vertex normals via finite differences for terrain lighting
+  - Vertex struct extended with nx, ny, nz (normal components)
+  - Pipeline vertex layout updated: inPos (location 0) + inNormal (location 1)
+  - vert.glsl passes fragNormal to fragment shader
+  - frag.glsl applies Lambertian diffuse shading with directional light
+  - Normals computed in generateMesh() using central differences:
+      tangent_u = pos(x+1) - pos(x-1),  tangent_v = pos(y+1) - pos(y-1)
+      normal = cross(tangent_u, tangent_v), normalized
+  - evalSurfacePos(face, u, v) maps a UV coordinate to its final world-space
+    position (cube→sphere→terrain displacement). Used to sample one grid step
+    beyond chunk boundaries for correct central differences at edges.
+  - BOUNDARY FIX: Without evalSurfacePos(), boundary vertices used forward or
+    backward differences (only one neighbor exists inside the chunk). This gave
+    different normals for the same vertex on adjacent chunks, causing lighting
+    seams. By sampling outside the chunk (u - du or v - dv), both neighbors of
+    a boundary vertex are always available, and adjacent chunks compute identical
+    normals at shared edges.
+
+- Adaptive split budget replacing fixed MAX_SPLITS_PER_FRAME
+  - SPLIT_BUDGET_MS = 6.0 — max milliseconds per frame for LOD splits
+  - SPLIT_BUDGET_MIN_MS = 0.5 — minimum so LOD always makes forward progress
+  - SPLIT_BUDGET_MARGIN_MS = 1.0 — safety margin reserved for draw + submit
+  - Each frame, headroom is calculated:
+      headroom = TARGET_FRAME_TIME - dt + g_timeUpdateMs
+      budget = clamp(headroom - margin, MIN, MAX)
+  - Budget converted to performance counter ticks → g_splitDeadline
+  - update() checks SDL_GetPerformanceCounter() >= g_splitDeadline and returns
+    early when the budget is exhausted, deferring remaining splits to next frame.
+  - MOTIVATION: A fixed split count (e.g. 4 per frame) wasted time on fast
+    frames and caused stutters on slow frames. Time-based budgeting adapts
+    naturally: fast frames (low draw count) do more splits, slow frames
+    (many draws/uploads) do fewer. The minimum ensures LOD never stalls.
+
+- Background mesh generation with worker thread pool
+  - Producer-consumer architecture with mutex-protected deques:
+      g_requestQueue (SplitRequest) — parent chunks waiting to be subdivided
+      g_resultQueue  (SplitResult)  — completed children with CPU mesh data
+  - SplitRequest { Chunk* parent }
+  - SplitResult  { Chunk* parent; Chunk* children[4] }
+  - NUM_MESH_WORKERS = 3 worker threads
+  - meshWorkerFunc() loop: dequeue request → allocate 4 child chunks →
+    call generateMesh() on each → enqueue SplitResult. Sleeps 1ms when idle.
+  - requestSplit(Chunk*) sets c->pendingSplit = true, enqueues request.
+    The pendingSplit flag prevents duplicate requests and allows cancellation
+    if the chunk merges before the result arrives.
+  - startMeshWorker() / stopMeshWorker() manage the thread pool lifecycle
+    using g_workerRunning atomic flag.
+  - MOTIVATION: generateMesh() is the most expensive per-chunk operation
+    (Perlin noise with 12 octaves at GRID=32 → 1089 vertices). Running it on
+    the main thread caused multi-millisecond stalls. Moving it to background
+    threads decouples CPU mesh generation from the render loop entirely. The
+    main thread only pays for the GPU upload cost.
+
+- Batched GPU uploads via uploadMeshBatched()
+  - uploadMeshBatched(Mesh&, SDL_GPUCopyPass*, vector<TransferBuffer*>&)
+    stages a mesh's VBO and IBO into a shared copy pass without creating its
+    own command buffer. Transfer buffers are collected in the vector and released
+    after the single command buffer is submitted.
+  - pollSplitResults() creates ONE command buffer + copy pass per frame,
+    uploads all ready meshes through it, then submits once.
+  - MOTIVATION: The original uploadMesh() created a command buffer, copy pass,
+    and submitted per mesh. With multiple children completing each frame, this
+    meant N command buffer submissions per frame — each with driver overhead.
+    Batching into one pass reduces this to a single submit regardless of how
+    many meshes are ready.
+
+- Deferred upload timing — pollSplitResults() moved after SDL_Delay()
+  - Main loop order: LOD update → draw → submit render → SDL_Delay() → pollSplitResults()
+  - MOTIVATION: When pollSplitResults() ran before the render submit, GPU upload
+    and render command buffers serialized — the GPU had to finish the upload pass
+    before starting the render pass, adding 5-9ms to the submit time. By deferring
+    uploads to after the sleep (when the GPU has already finished the render pass),
+    the upload command buffer executes during idle GPU time. Meshes become visible
+    next frame. Profiling confirmed sub dropped from 5-9ms spikes to 0.3-0.7ms.
+
+- Debug stats in title bar and console
+  - g_pendingRequests — snapshot of g_requestQueue.size()
+  - g_readyResults   — snapshot of g_resultQueue.size()
+  - g_uploadsThisFrame — meshes uploaded this frame
+  - Title bar format: "draws=N culled=N tris=N lod=Xms draw=Xms sub=Xms q=N rdy=N up=N"
+  - Console printf every 0.5s with same stats + camera position
+  - MOTIVATION: Threading bugs are invisible without instrumentation. These
+    stats show pipeline health at a glance: q rising means workers are saturated,
+    rdy rising means the main thread isn't consuming fast enough, up=0 with q
+    draining confirms uploads are happening (just after stats are printed).
+
+Modified:
+- GRID increased 16 → 32 (4x vertices per chunk, finer terrain detail)
+- MAX_LEVEL increased 10 → 12 (deeper LOD subdivision near surface)
+- NOISE_OCTAVES increased 8 → 12 (finer noise detail to match GRID increase)
+- MAX_SPLITS_PER_FRAME replaced by adaptive time-based budget
+- Single worker thread replaced by configurable pool (NUM_MESH_WORKERS)
+- uploadMesh() split into uploadMesh() (standalone) and uploadMeshBatched() (shared pass)
+
+CHANGES TO IMPLEMENTATION (13-04-2026):
+==========================
+
+Added:
+- AABB frustum culling replacing bounding sphere tests
+  - AABB struct (min/max Vec3 corners)
+  - chunkAABB() computes axis-aligned bounding box from 9 sample points
+    (4 corners, 4 edge midpoints, center), extended by MAX_HEIGHT
+  - isChunkVisible() uses p-vertex method: for each frustum plane, selects the
+    AABB corner most aligned with the plane normal; if behind the plane, the
+    entire box is outside. Tighter culling than bounding spheres.
+- Horizon occlusion culling
+  - isAboveHorizon() culls chunks hidden behind the planet's curvature using
+    the AABB center and half-diagonal as a conservative bounding sphere
+  - g_horizonCulling flag toggled by F2 key
+- Debug observer camera (F1 key)
+  - Freezes the culling/LOD camera at its current position
+  - Render camera continues to move freely (10x speed in debug mode)
+  - Culled areas appear as visible gaps when viewed from observer
+  - Restores gameplay camera position on exit
+  - g_cullCamPos/Fwd/Up/Right store the frozen culling camera state
+- buildMVPEx() builds MVP from explicit camera state (for cull camera)
+- LOD split/merge and horizon test now use g_cullCamPos instead of cameraPos
+- Title bar shows [DEBUG] and [NO HORIZON] indicators when active
+
+Removed:
+- chunkBoundingRadius() (replaced by chunkAABB())
+- Bounding sphere frustum test in isChunkVisible()
+- 5% horizon tightening factor (Reff = PLANET_RADIUS * 1.05f)
+- Frustum plane extraction from drawPlanet() (moved to main loop before LOD update)
+
+Modified:
+- SPLIT_DISTANCE reduced to PLANET_RADIUS * 4.0 (from * 10.0)
+- Frustum planes extracted from cull camera before LOD update
+- Camera speed scales 10x when debug observer mode is active
+
 CHANGES TO IMPLEMENTATION (12-04-2026):
 ==========================
 
