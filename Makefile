@@ -4,7 +4,7 @@
 
 # Compiler settings - Can be customized.
 CC = g++
-CXXFLAGS = -std=c++11 -Wall -I src/include
+CXXFLAGS = -std=c++11 -Wall -I src/include -I src
 LDFLAGS = -L src/lib -lSDL3
 GLSLC = glslc
 
@@ -12,7 +12,7 @@ GLSLC = glslc
 APPNAME = pr
 SHADERDIR = shaders
 EXT = .cpp
-SRCDIR = /dev/planet-renderer
+SRCDIR = src
 OBJDIR = obj
 
 ############## Do not change anything from here downwards! #############

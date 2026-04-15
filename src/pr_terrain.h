@@ -1,0 +1,56 @@
+// ══════════════════════════════════════════════════════════════════════════════
+// pr_terrain.h — Terrain Generation Pipeline: Multi-biome Procedural Height
+//
+// Implements a 7-stage pipeline that converts unit-sphere direction → height:
+//   1. Large-scale signals    (continent, tectonics, moisture, temperature)
+//   2. Biome weights          (6-zone soft classification + ruggedness)
+//   3. Domain warp            (two-level cascaded warp)
+//   4. Per-biome generators   (ocean/lowland/plain/hill/plateau/mountain)
+//   5. Weighted biome blend
+//   6. Additive features      (flanking, slope detail, terracing, sea compress)
+//   7. World detail height    (LOD-gated fine layers, walkability-bounded)
+//
+// terrain()          — normalized height from unit-sphere coords, LOD-aware
+// worldDetailHeight  — world-space fine detail (LOD 12–19), walkability-bounded
+// evalSurfacePos     — displaced sphere surface position at (face, u, v)
+// cameraAltitude     — signed distance above terrain surface below camera
+//
+// Dependencies: pr_math.h, pr_noise.h (terrain), pr_transform.h (camera)
+// ══════════════════════════════════════════════════════════════════════════════
+#pragma once
+
+#include "pr_math.h"
+
+// ── Cube faces (for cube-mapped quadtree) ────────────────────────────────────
+enum Face { POS_X, NEG_X, POS_Y, NEG_Y, POS_Z, NEG_Z };
+
+// Map cube face parametric (u,v) to 3D cube-space point
+Vec3 faceToCube(Face face, float u, float v);
+
+// ── Pipeline stage data ──────────────────────────────────────────────────────
+// Stage 1 output: large-scale control signals sampled at low frequency
+struct LargeScaleSignals {
+    float continent, tectonics, moisture, temperature, localVar;
+};
+
+// Stage 2 output: soft biome classification (weights sum to ~1)
+struct BiomeWeights {
+    float oceanW, lowlandW, plainW, hillW, plateauW, mountainW, ruggedW;
+};
+
+// ── Main terrain entry points ────────────────────────────────────────────────
+
+// Normalized terrain height from unit-sphere direction (x,y,z scaled by g_noiseScale).
+// chunkLevel controls LOD-aware octave capping.
+float terrain(float x, float y, float z, int chunkLevel);
+
+// World-space detail noise (LOD-gated, walkability-bounded layers).
+// Active at LOD 12+; each layer only activates at its minimum LOD threshold.
+float worldDetailHeight(float wx, float wy, float wz, int chunkLevel);
+
+// Evaluate displaced sphere surface position at (face, u, v) including
+// both terrain() height and worldDetailHeight() fine layers.
+Vec3 evalSurfacePos(Face face, float u, float v, int chunkLevel);
+
+// Signed altitude of the camera above the terrain surface directly below it.
+double cameraAltitude();

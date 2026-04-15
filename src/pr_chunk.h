@@ -1,0 +1,88 @@
+// ══════════════════════════════════════════════════════════════════════════════
+// pr_chunk.h — Quadtree Chunk, LOD Management, Frustum Culling
+//
+// Each Chunk represents a quadtree node on one of 6 cube faces.  Parametric
+// bounds (u0,v0)→(u1,v1) map through faceToCube → normalize → sphere.
+//
+// LOD decisions use chunkScreenFraction (angular size on screen) with:
+//   - Elevation bias  — higher terrain gets more detail
+//   - Near boost      — extra detail when camera is close
+//   - Level-dependent threshold — finer levels need larger screen fraction
+//   - Merge hysteresis — prevents split/merge oscillation
+//
+// Frustum culling uses a full 26-axis Separating Axis Test (SAT) between
+// the view frustum and the chunk's AABB (transformed to view space).
+// Near guard: if camera is inside the AABB, the chunk is always visible.
+//
+// Dependencies: pr_math.h, pr_grid.h, pr_terrain.h, pr_mesh.h
+// ══════════════════════════════════════════════════════════════════════════════
+#pragma once
+
+#include "pr_math.h"
+#include "pr_grid.h"
+#include "pr_terrain.h"
+#include "pr_mesh.h"
+#include "pr_frame.h"
+#include <vector>
+#include <cstdint>
+
+// ── Chunk struct ─────────────────────────────────────────────────────────────
+struct Chunk {
+    float u0, v0, u1, v1;          // parametric bounds on cube face
+    int level;                      // quadtree depth (0 = root, MAX_LEVEL = finest)
+    Face face;                      // which of 6 cube faces
+    bool isLeaf = true;             // true if no children
+    bool pendingSplit = false;       // true if background split is queued
+    Chunk* children[4]{};           // quadtree children (NW, NE, SW, SE)
+    Vec3d worldCenter{};            // double-precision center (for floating origin)
+    GridCell gridCell{};            // floating-origin cell
+    Vec3 localCenter{};             // cell-local offset
+    Mesh mesh;                      // GPU-uploaded mesh data
+    Chunk() = default;
+    Chunk(float inU0, float inV0, float inU1, float inV1, int inLevel, Face inFace)
+        : u0(inU0), v0(inV0), u1(inU1), v1(inV1), level(inLevel), face(inFace),
+          isLeaf(true), pendingSplit(false) {
+        children[0] = children[1] = children[2] = children[3] = nullptr;
+    }
+};
+
+// ── Bounding volume types ────────────────────────────────────────────────────
+struct AABB { Vec3 mn; Vec3 mx; };
+struct SphereBound { Vec3 center; float radius; };
+
+// ── LOD constants ────────────────────────────────────────────────────────────
+extern const float SPLIT_SCREEN_FRACTION;  // base screen-fraction threshold for splitting
+extern const float LOD_FINE_BIAS;          // extra threshold at finer levels
+extern const float LOD_NEAR_RADIUS;        // distance within which near-boost activates
+extern const float LOD_NEAR_BOOST;         // max multiplier for near-camera chunks
+extern const float MERGE_HYSTERESIS;       // merge threshold = split threshold / this
+
+// ── Planet roots ─────────────────────────────────────────────────────────────
+extern std::vector<Chunk*> roots;   // 6 root chunks (one per cube face)
+
+// ── Functions ────────────────────────────────────────────────────────────────
+// Sphere projection
+Vec3 cubeToSphere(Face face, float u, float v);
+Vec3 chunkCenter(Chunk* c);
+
+// Bounding volumes
+AABB chunkAABB(Chunk* c);
+SphereBound chunkSphereBound(Chunk* c, const AABB* box = nullptr);
+
+// Visibility (SAT frustum culling)
+bool isChunkVisible(Chunk* c, const AABB& box, const FrameContext& ctx);
+
+// LOD decisions
+bool shouldSplit(Chunk* c, const FrameContext& ctx);
+bool shouldMerge(Chunk* c, const FrameContext& ctx);
+
+// Tree operations
+void split(Chunk* c);                  // synchronous split + immediate upload
+void merge(Chunk* c);                  // collapse children, release GPU buffers
+void update(Chunk* c, const FrameContext& ctx);  // recursive LOD update
+void releaseGPUBuffers(Chunk* c);      // recursive GPU buffer release
+void freeChunkSubtree(Chunk* c);       // recursive free (cancels pending, deletes)
+
+// Planet lifecycle
+void initPlanet();                     // create 6 root face chunks
+void updatePlanet(const FrameContext& ctx);  // adaptive LOD update across all roots
