@@ -3,3 +3,11 @@ TODO:
 
 x Implement a player camera that will work as free camera for "space navigation"
 - Add noise to the terrain mesh of planet
+- LOD threshold tuning: at ~4 km altitude the scene reaches 1100+ draw calls and
+  2.5M+ tris, pushing draw time to 5+ ms and sub (GPU submit) to 4-6 ms. Root
+  cause is SPLIT_THRESHOLD calibrated for walking-scale distances. Options:
+    a) Raise SPLIT_THRESHOLD to reduce max draw count at close range
+    b) Add a max-draws-per-frame budget clamp that suppresses further splits once
+       a target draw count (e.g. 700) is reached for the frame
+  The adaptive split cap (MAX_SPLITS_PER_FRAME / q-based back-off) is working
+  well and should be kept. This is purely a steady-state overdraw issue.
