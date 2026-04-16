@@ -57,6 +57,7 @@ static const float g_tanHalfFov = tanf(45.0f * MATH_PI / 360.0f);  // FOV = 45°
 // ── SAT constants ────────────────────────────────────────────────────────────
 static const float SAT_Z_NEAR = -1.0f;    // frustum near plane in view space (reversed-Z)
 static const float SAT_Z_FAR  = -1e7f;    // far clamp for SAT (infinite projection)
+static const float HORIZON_EPS = 1e-4f;
 
 // ── Split budget (module-local) ──────────────────────────────────────────────
 static int g_splitsThisFrame    = 0;
@@ -137,11 +138,42 @@ static bool isPointInsideAABB(const Vec3& p, const AABB& box) {
         && p.z >= box.mn.z && p.z <= box.mx.z;
 }
 
-static bool isCameraNearChunk(Chunk* c, const AABB* box, const Vec3& camAbsF) {
+// isCameraNearChunk receives an already-computed SphereBound to avoid
+// recomputing it when the AABB point-in-box test fails.
+static bool isCameraNearChunk(const SphereBound& bound, const AABB* box, const Vec3& camAbsF) {
     if (box && isPointInsideAABB(camAbsF, *box)) return true;
-    SphereBound bound = chunkSphereBound(c, box);
     Vec3 d = bound.center - camAbsF;
     return (d * d) <= bound.radius * bound.radius;
+}
+
+// Returns true when the chunk sphere is fully hidden by the planet horizon.
+//
+// Tangent-plane occlusion in planet-centred space:
+//   A surface point P (|P| = R) is on the visible hemisphere iff dot(C, P) >= R²,
+//   where C is the camera position vector from the planet centre.
+//   For a chunk sphere (centre B, radius r), the maximum value of dot(C, x) over
+//   the sphere is dot(C, B) + |C|·r.  If that maximum is still below R², the entire
+//   chunk is behind the planet and can be culled.
+//
+//   bound.radius already includes chunkBoundSlack (3×maxHeight + 8 m), so terrain
+//   peaks that protrude above the base sphere stay visible near the limb.
+static bool isChunkOccludedByPlanetHorizon(const SphereBound& bound, const FrameContext& ctx) {
+    Vec3 camVec = ctx.cullCamAbsF - planetCenter;
+    float camDist = MATH_VEC3_NORM_2(camVec);
+
+    // Only valid when camera is above the planet surface.
+    if (camDist <= PLANET_RADIUS + HORIZON_EPS) return false;
+
+    Vec3 chunkVec = bound.center - planetCenter;
+
+    // Horizon threshold: tangent-plane equation for base sphere of radius PLANET_RADIUS.
+    float horizonPlane = PLANET_RADIUS * PLANET_RADIUS;
+
+    // Max dot(camVec, x) over chunk sphere — achieved at centre displaced by radius
+    // along the camVec direction.
+    float maxChunkPlane = camVec * chunkVec + camDist * bound.radius;
+
+    return maxChunkPlane < horizonPlane;
 }
 
 // ── SAT frustum culling ──────────────────────────────────────────────────────
@@ -231,7 +263,10 @@ static bool satFrustumAABB(const float vm[16], float xn, float yn, const AABB& a
 
 // ── Visibility ───────────────────────────────────────────────────────────────
 bool isChunkVisible(Chunk* c, const AABB& box, const FrameContext& ctx) {
-    if (isCameraNearChunk(c, &box, ctx.cullCamAbsF)) return true;  // near guard: always visible
+    // Compute sphere bound once; shared by near-guard and horizon test.
+    SphereBound bound = chunkSphereBound(c, &box);
+    if (isCameraNearChunk(bound, &box, ctx.cullCamAbsF)) return true;  // near guard: always visible
+    if (g_enableHorizonOcclusion && isChunkOccludedByPlanetHorizon(bound, ctx)) return false;
     return satFrustumAABB(ctx.cullViewMat, ctx.satXNear, ctx.satYNear, box);
 }
 

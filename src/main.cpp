@@ -5,7 +5,7 @@
 //
 // Controls: 0=fill, 1=wireframe, WASD=move, Space/Tab=up/down,
 //           Arrows=orbit player, ESC=toggle mouse lock, Q/E=roll,
-//           F1=toggle debug camera, F3=precision diagnostic,
+//           F1=toggle debug camera, F2=toggle horizon culling, F3=precision diagnostic,
 //           F4=pause sun, F5=camera transform
 //
 // Main loop order:
@@ -60,6 +60,7 @@ Vec3 planetCenter = {0, 0, 0};
 // F1 toggles debug mode: camera moves freely while LOD stays frozen at g_cullCam
 bool g_debugCamera = false;
 Transform g_cullCam = {};  // camera used for LOD/culling (frozen in debug mode)
+bool g_enableHorizonOcclusion = true;
 
 // ── Player (fixed on planet surface) ─────────────────────────────────────────
 Transform player = {
@@ -202,6 +203,10 @@ int main(int, char**)
                     g_debugCamera = !g_debugCamera;
                     if (g_debugCamera) g_cullCam = camera;
                     else               camera = g_cullCam;
+                }
+                else if (e.key.key == SDLK_F2) {
+                    g_enableHorizonOcclusion = !g_enableHorizonOcclusion;
+                    std::printf("Horizon occlusion: %s\n", g_enableHorizonOcclusion ? "ON" : "OFF");
                 }
                 else if (e.key.key == SDLK_F3) printPrecisionDiagnostic();
                 else if (e.key.key == SDLK_F4) g_sunPaused = !g_sunPaused;

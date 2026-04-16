@@ -60,6 +60,9 @@ extern const float MERGE_HYSTERESIS;       // merge threshold = split threshold 
 // ── Planet roots ─────────────────────────────────────────────────────────────
 extern std::vector<Chunk*> roots;   // 6 root chunks (one per cube face)
 
+// ── Runtime toggles ──────────────────────────────────────────────────────────
+extern bool g_enableHorizonOcclusion;  // F2: enable/disable planet horizon occlusion culling
+
 // ── Functions ────────────────────────────────────────────────────────────────
 // Sphere projection
 Vec3 cubeToSphere(Face face, float u, float v);
