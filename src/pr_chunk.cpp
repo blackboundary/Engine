@@ -42,7 +42,7 @@ extern SDL_GPUDevice* device;
 // ── LOD constants ─────────────────────────────────────────────────────────────
 const float SPLIT_SCREEN_FRACTION = 0.95f;     // base screen-fraction trigger
 const float LOD_FINE_BIAS         = 0.8f;      // threshold += this × level/MAX_LEVEL
-const float LOD_NEAR_RADIUS       = 1000.0f;   // distance for near-boost activation
+const float LOD_NEAR_RADIUS       = 300.0f;   // distance for near-boost activation
 const float LOD_NEAR_BOOST        = 3.0f;      // max multiplier when very close
 const float MERGE_HYSTERESIS      = 1.5f;      // merge = split / MERGE_HYSTERESIS
 
