@@ -1,5 +1,5 @@
 // ══════════════════════════════════════════════════════════════════════════════
-// pr_mesh.cpp — Mesh generation: terrain sampling, normals, GPU upload
+// pr_mesh.cpp — Mesh generation + pool-based GPU upload
 //
 // generateMesh:
 //   1. Compute chunk center in double-precision (worldCenter, gridCell, localCenter)
@@ -7,24 +7,203 @@
 //   3. Normals via central finite differences (edge vertices extrapolate off-grid)
 //   4. Triangle indices for GRID×GRID quads
 //   5. Edge skirts: duplicate edge vertices displaced inward by 2×maxHeight
-//      to hide gaps between chunks at different LOD levels
 //
-// uploadMesh:         Immediate upload — creates own command buffer + copy pass
-// uploadMeshBatched:  Batched upload — appends to caller's copy pass (for workers)
+// MeshPool:
+//   Single VBO + IBO shared by all chunks.
+//   Fixed-size slot allocator: O(1) alloc/free via slot-index free-list.
+//   Chunk meshes are exactly CHUNK_VERT_COUNT vertices / CHUNK_IDX_COUNT indices.
+//   Non-chunk meshes (player sphere) are allocated but never recycled.
+//
+// uploadMesh:         Allocate pool slot + immediate upload (own cmd buffer)
+// uploadMeshBatched:  Allocate pool slot + append to caller's copy pass
+// freeMeshSlot:       Return slot to free list (chunk-sized slots only)
 // ══════════════════════════════════════════════════════════════════════════════
 #include "pr_mesh.h"
 #include "pr_chunk.h"
 #include "pr_terrain.h"
+#include "pr_render.h"
 #include "pr_grid.h"
+#include "pr_config.h"
 #include <cstring>
 #include <cstdio>
 
-extern const int GRID;
-extern const float PLANET_RADIUS;
-extern float g_noiseScale;
-extern float g_maxHeight;
-extern SDL_GPUDevice* device;
+MeshPool g_meshPool;
 
+// ── MeshPool ──────────────────────────────────────────────────────────────────
+
+bool MeshPool::init(SDL_GPUDevice* dev, uint32_t maxVertices, uint32_t maxIndices) {
+    totalVertexCapacity = maxVertices;
+    totalIndexCapacity  = maxIndices;
+    usedVertices = 0;
+    usedIndices  = 0;
+
+    SDL_GPUBufferCreateInfo vboInfo{};
+    vboInfo.size  = maxVertices * sizeof(Vertex);
+    vboInfo.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+    vbo = SDL_CreateGPUBuffer(dev, &vboInfo);
+
+    SDL_GPUBufferCreateInfo iboInfo{};
+    iboInfo.size  = maxIndices * sizeof(uint32_t);
+    iboInfo.usage = SDL_GPU_BUFFERUSAGE_INDEX;
+    ibo = SDL_CreateGPUBuffer(dev, &iboInfo);
+
+    if (!vbo || !ibo) {
+        std::fprintf(stderr, "MeshPool::init: failed to create GPU buffers: %s\n", SDL_GetError());
+        if (vbo) { SDL_ReleaseGPUBuffer(dev, vbo); vbo = nullptr; }
+        if (ibo) { SDL_ReleaseGPUBuffer(dev, ibo); ibo = nullptr; }
+        return false;
+    }
+    std::printf("MeshPool: %.1f MB VBO + %.1f MB IBO\n",
+        vboInfo.size / (1024.0f * 1024.0f),
+        iboInfo.size / (1024.0f * 1024.0f));
+    return true;
+}
+
+void MeshPool::destroy(SDL_GPUDevice* dev) {
+    if (vbo) { SDL_ReleaseGPUBuffer(dev, vbo); vbo = nullptr; }
+    if (ibo) { SDL_ReleaseGPUBuffer(dev, ibo); ibo = nullptr; }
+    freeSlots.clear();
+    usedVertices = 0;
+    usedIndices  = 0;
+}
+bool MeshPool::alloc(uint32_t vertexCount, uint32_t indexCount, MeshSlot& outSlot) {
+    std::lock_guard<std::mutex> lock(mutex);
+
+    // Try free list first — O(1) pop, raw offsets stored directly
+    if (!freeSlots.empty()) {
+        FreeEntry fe = freeSlots.front();
+        freeSlots.pop_front();
+        outSlot.vertexOffset = fe.vertexOffset;
+        outSlot.indexOffset  = fe.indexOffset;
+        outSlot.vertexCount  = vertexCount;
+        outSlot.indexCount   = indexCount;
+        outSlot.valid        = true;
+#ifdef MESH_POOL_DEBUG
+        allocCount++;
+#endif
+        return true;
+    }
+
+    // Bump allocate a new slot
+    if (usedVertices + vertexCount > totalVertexCapacity ||
+        usedIndices  + indexCount  > totalIndexCapacity) {
+        std::fprintf(stderr, "MeshPool::alloc: pool full (v=%u/%u i=%u/%u)\n",
+            usedVertices, totalVertexCapacity, usedIndices, totalIndexCapacity);
+        return false;
+    }
+
+    outSlot.vertexOffset = usedVertices;
+    outSlot.indexOffset  = usedIndices;
+    outSlot.vertexCount  = vertexCount;
+    outSlot.indexCount   = indexCount;
+    outSlot.valid        = true;
+
+    usedVertices += vertexCount;
+    usedIndices  += indexCount;
+#ifdef MESH_POOL_DEBUG
+    allocCount++;
+#endif
+    return true;
+}
+
+void MeshPool::free(const MeshSlot& slot) {
+    if (!slot.valid) return;
+    std::lock_guard<std::mutex> lock(mutex);
+#ifdef MESH_POOL_DEBUG
+    allocCount--;
+    if (allocCount < 0)
+        std::fprintf(stderr, "MeshPool::free: allocCount went negative\n");
+#endif
+    // Only recycle chunk-sized slots; non-chunk slots (e.g. player mesh)
+    // are never recycled — they stay allocated until pool destroy.
+    // Store raw offsets directly — no slot-index arithmetic needed.
+    if (slot.vertexCount == CHUNK_VERT_COUNT && slot.indexCount == CHUNK_IDX_COUNT) {
+        freeSlots.push_back({slot.vertexOffset, slot.indexOffset});
+    }
+}
+
+// ── freeMeshSlot ──────────────────────────────────────────────────────────────
+void freeMeshSlot(Mesh& mesh) {
+    g_meshPool.free(mesh.slot);
+    mesh.slot = {};
+}
+
+// ── printMeshPoolStats ────────────────────────────────────────────────────────
+void printMeshPoolStats() {
+    std::lock_guard<std::mutex> lock(g_meshPool.mutex);
+    uint32_t freeCount = static_cast<uint32_t>(g_meshPool.freeSlots.size());
+    float util = meshPoolUtilization();
+    const char* warn = util > 0.95f ? " [CRITICAL]" : util > 0.80f ? " [WARNING]" : "";
+    std::printf("\n=== MeshPool Stats ===\n");
+    std::printf("  utilization: %d%%%s\n", static_cast<int>(util * 100.0f + 0.5f), warn);
+    std::printf("  free slots: %u\n", freeCount);
+    std::printf("  VBO: %.1f / %.1f MB  (%u / %u verts)\n",
+        g_meshPool.usedVertices * sizeof(Vertex) / (1024.0f * 1024.0f),
+        g_meshPool.totalVertexCapacity * sizeof(Vertex) / (1024.0f * 1024.0f),
+        g_meshPool.usedVertices, g_meshPool.totalVertexCapacity);
+    std::printf("  IBO: %.1f / %.1f MB  (%u / %u indices)\n",
+        g_meshPool.usedIndices * sizeof(uint32_t) / (1024.0f * 1024.0f),
+        g_meshPool.totalIndexCapacity * sizeof(uint32_t) / (1024.0f * 1024.0f),
+        g_meshPool.usedIndices, g_meshPool.totalIndexCapacity);
+#ifdef MESH_POOL_DEBUG
+    std::printf("  allocCount (live slots): %d\n", g_meshPool.allocCount);
+#endif
+    std::printf("=====================\n\n");
+}
+
+float meshPoolUtilization() {
+    std::lock_guard<std::mutex> lock(g_meshPool.mutex);
+    uint32_t bumped = g_meshPool.usedVertices / CHUNK_VERT_COUNT;
+    uint32_t freed  = static_cast<uint32_t>(g_meshPool.freeSlots.size());
+    uint32_t live   = (bumped > freed) ? (bumped - freed) : 0;
+    return static_cast<float>(live) / static_cast<float>(POOL_MAX_CHUNKS);
+}
+
+// ── MeshPool::validate ────────────────────────────────────────────────────────
+bool MeshPool::validate() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    bool ok = true;
+
+    // Free-list entries must be within the bump high-water marks
+    for (size_t i = 0; i < freeSlots.size(); i++) {
+        if (freeSlots[i].vertexOffset + CHUNK_VERT_COUNT > usedVertices) {
+            std::fprintf(stderr, "MeshPool::validate: freeSlots[%zu].vertexOffset=%u out of range (usedVertices=%u)\n",
+                i, freeSlots[i].vertexOffset, usedVertices);
+            ok = false;
+        }
+        if (freeSlots[i].indexOffset + CHUNK_IDX_COUNT > usedIndices) {
+            std::fprintf(stderr, "MeshPool::validate: freeSlots[%zu].indexOffset=%u out of range (usedIndices=%u)\n",
+                i, freeSlots[i].indexOffset, usedIndices);
+            ok = false;
+        }
+    }
+
+    // High-water marks must not exceed total capacity
+    if (usedVertices > totalVertexCapacity) {
+        std::fprintf(stderr, "MeshPool::validate: usedVertices=%u exceeds capacity=%u\n",
+            usedVertices, totalVertexCapacity);
+        ok = false;
+    }
+    if (usedIndices > totalIndexCapacity) {
+        std::fprintf(stderr, "MeshPool::validate: usedIndices=%u exceeds capacity=%u\n",
+            usedIndices, totalIndexCapacity);
+        ok = false;
+    }
+
+#ifdef MESH_POOL_DEBUG
+    if (allocCount < 0) {
+        std::fprintf(stderr, "MeshPool::validate: allocCount=%d is negative\n", allocCount);
+        ok = false;
+    }
+#endif
+
+    if (ok)
+        std::printf("MeshPool::validate: OK (usedV=%u usedI=%u freeSlots=%zu)\n",
+            usedVertices, usedIndices, freeSlots.size());
+    return ok;
+}
+
+// ── generateMesh ─────────────────────────────────────────────────────────────
 Mesh generateMesh(Chunk* c) {
     Mesh m;
 
@@ -35,18 +214,17 @@ Mesh generateMesh(Chunk* c) {
     double cpLen = sqrt((double)cp.x * cp.x + (double)cp.y * cp.y + (double)cp.z * cp.z);
     Vec3d centerDir = {cp.x / cpLen, cp.y / cpLen, cp.z / cpLen};
     float centerHeight = terrain(
-        static_cast<float>(centerDir.x) * g_noiseScale,
-        static_cast<float>(centerDir.y) * g_noiseScale,
-        static_cast<float>(centerDir.z) * g_noiseScale, c->level);
-    double centerR = (double)PLANET_RADIUS + (double)centerHeight * (double)g_maxHeight;
+        static_cast<float>(centerDir.x) * g_terrain.noiseScale,
+        static_cast<float>(centerDir.y) * g_terrain.noiseScale,
+        static_cast<float>(centerDir.z) * g_terrain.noiseScale, c->level);
+    double centerR = (double)PLANET_RADIUS + (double)centerHeight * (double)g_terrain.maxHeight;
     centerR += (double)worldDetailHeight(
         (float)(centerDir.x * centerR), (float)(centerDir.y * centerR), (float)(centerDir.z * centerR), c->level);
     c->worldCenter = {centerDir.x * centerR, centerDir.y * centerR, centerDir.z * centerR};
 
-    // Convert to floating-origin representation for camera-relative rendering
     gridFromAbsoluteD(c->worldCenter, c->gridCell, c->localCenter);
 
-    // Sample terrain at each grid vertex, store chunk-local positions
+    // Sample terrain at each grid vertex
     for (int y = 0; y <= GRID; y++)
     for (int x = 0; x <= GRID; x++) {
         float fu = (float)x / GRID;
@@ -56,8 +234,8 @@ Mesh generateMesh(Chunk* c) {
         Vec3 p = faceToCube(c->face, u, v);
         float len = MATH_VEC3_NORM_2(p);
         Vec3 dir = {p.x / len, p.y / len, p.z / len};
-        float height = terrain(dir.x * g_noiseScale, dir.y * g_noiseScale, dir.z * g_noiseScale, c->level);
-        double r = (double)PLANET_RADIUS + (double)height * (double)g_maxHeight;
+        float height = terrain(dir.x * g_terrain.noiseScale, dir.y * g_terrain.noiseScale, dir.z * g_terrain.noiseScale, c->level);
+        double r = (double)PLANET_RADIUS + (double)height * (double)g_terrain.maxHeight;
         double rwx = dir.x * r, rwy = dir.y * r, rwz = dir.z * r;
         r += (double)worldDetailHeight((float)rwx, (float)rwy, (float)rwz, c->level);
         float lx = static_cast<float>((double)dir.x * r - c->worldCenter.x);
@@ -67,9 +245,7 @@ Mesh generateMesh(Chunk* c) {
         m.vertices.push_back({lx, ly, lz, 0, 0, 0, dir.x, dir.y, dir.z, elev});
     }
 
-    // Normals via central finite differences.
-    // Interior vertices use neighbours from the grid; edge vertices
-    // call evalSurfacePos to sample one step beyond the chunk boundary.
+    // Normals via central finite differences
     float du = (c->u1 - c->u0) / GRID;
     float dv = (c->v1 - c->v0) / GRID;
 
@@ -104,7 +280,7 @@ Mesh generateMesh(Chunk* c) {
         m.vertices[idx].nz = n.z;
     }
 
-    // Main grid indices: two triangles per quad
+    // Main grid indices
     for (int y = 0; y < GRID; y++)
     for (int x = 0; x < GRID; x++) {
         int i = y * (GRID + 1) + x;
@@ -116,8 +292,7 @@ Mesh generateMesh(Chunk* c) {
         m.indices.push_back(i + GRID + 1);
     }
 
-    // Edge skirts: duplicate edge vertices displaced inward along radial
-    // direction by 2×maxHeight.  Hides T-junction gaps between LOD levels.
+    // Edge skirts
     int edgeIndices[4][GRID + 1];
     for (int i = 0; i <= GRID; i++) {
         edgeIndices[0][i] = i;
@@ -136,9 +311,9 @@ Mesh generateMesh(Chunk* c) {
             float len = sqrtf(wx*wx + wy*wy + wz*wz);
             Vec3 dir = {wx/len, wy/len, wz/len};
             m.vertices.push_back({
-                orig.x - dir.x * g_maxHeight * 2.0f,
-                orig.y - dir.y * g_maxHeight * 2.0f,
-                orig.z - dir.z * g_maxHeight * 2.0f,
+                orig.x - dir.x * g_terrain.maxHeight * 2.0f,
+                orig.y - dir.y * g_terrain.maxHeight * 2.0f,
+                orig.z - dir.z * g_terrain.maxHeight * 2.0f,
                 orig.nx, orig.ny, orig.nz,
                 dir.x, dir.y, dir.z,
                 orig.elevation
@@ -160,135 +335,113 @@ Mesh generateMesh(Chunk* c) {
     return m;
 }
 
-// ── Immediate GPU upload ────────────────────────────────────────────────────
-// Creates GPU buffers, transfer buffers, copies data, submits own command buffer.
-// Used for initial planet setup and synchronous splits.
-void uploadMesh(Mesh& mesh) {
-    SDL_GPUBufferCreateInfo vboInfo{};
-    vboInfo.size = static_cast<Uint32>(mesh.vertices.size() * sizeof(Vertex));
-    vboInfo.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
-    mesh.vbo = SDL_CreateGPUBuffer(device, &vboInfo);
+// ── Shared upload helper ──────────────────────────────────────────────────────
+// Writes vertex + index data into the pool at the slot's offset via a transfer buffer.
+// The transfer buffers are appended to `transfers` for the caller to release.
+static bool uploadToPool(Mesh& mesh, SDL_GPUCopyPass* copyPass,
+                         std::vector<SDL_GPUTransferBuffer*>& transfers) {
+    const MeshSlot& slot = mesh.slot;
+    uint32_t vboBytes = slot.vertexCount * sizeof(Vertex);
+    uint32_t iboBytes = slot.indexCount  * sizeof(uint32_t);
 
-    SDL_GPUBufferCreateInfo iboInfo{};
-    iboInfo.size = static_cast<Uint32>(mesh.indices.size() * sizeof(uint32_t));
-    iboInfo.usage = SDL_GPU_BUFFERUSAGE_INDEX;
-    mesh.ibo = SDL_CreateGPUBuffer(device, &iboInfo);
+    SDL_GPUTransferBufferCreateInfo vboTI{};
+    vboTI.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    vboTI.size  = vboBytes;
+    SDL_GPUTransferBuffer* vboT = SDL_CreateGPUTransferBuffer(g_gpu.device, &vboTI);
 
-    if (!mesh.vbo || !mesh.ibo) {
-        std::fprintf(stderr, "Failed to create GPU buffers: %s\n", SDL_GetError());
-        if (mesh.vbo) { SDL_ReleaseGPUBuffer(device, mesh.vbo); mesh.vbo = nullptr; }
-        if (mesh.ibo) { SDL_ReleaseGPUBuffer(device, mesh.ibo); mesh.ibo = nullptr; }
-        return;
-    }
-
-    SDL_GPUTransferBufferCreateInfo vboTI{}; vboTI.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD; vboTI.size = vboInfo.size;
-    SDL_GPUTransferBuffer* vboT = SDL_CreateGPUTransferBuffer(device, &vboTI);
-    SDL_GPUTransferBufferCreateInfo iboTI{}; iboTI.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD; iboTI.size = iboInfo.size;
-    SDL_GPUTransferBuffer* iboT = SDL_CreateGPUTransferBuffer(device, &iboTI);
+    SDL_GPUTransferBufferCreateInfo iboTI{};
+    iboTI.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    iboTI.size  = iboBytes;
+    SDL_GPUTransferBuffer* iboT = SDL_CreateGPUTransferBuffer(g_gpu.device, &iboTI);
 
     if (!vboT || !iboT) {
-        std::fprintf(stderr, "Failed to create transfer buffers: %s\n", SDL_GetError());
-        if (vboT) SDL_ReleaseGPUTransferBuffer(device, vboT);
-        if (iboT) SDL_ReleaseGPUTransferBuffer(device, iboT);
-        if (mesh.vbo) { SDL_ReleaseGPUBuffer(device, mesh.vbo); mesh.vbo = nullptr; }
-        if (mesh.ibo) { SDL_ReleaseGPUBuffer(device, mesh.ibo); mesh.ibo = nullptr; }
-        return;
+        std::fprintf(stderr, "uploadToPool: failed to create transfer buffers: %s\n", SDL_GetError());
+        if (vboT) SDL_ReleaseGPUTransferBuffer(g_gpu.device, vboT);
+        if (iboT) SDL_ReleaseGPUTransferBuffer(g_gpu.device, iboT);
+        return false;
     }
 
-    void* vboM = SDL_MapGPUTransferBuffer(device, vboT, false);
-    void* iboM = SDL_MapGPUTransferBuffer(device, iboT, false);
+    void* vboM = SDL_MapGPUTransferBuffer(g_gpu.device, vboT, false);
+    void* iboM = SDL_MapGPUTransferBuffer(g_gpu.device, iboT, false);
     if (!vboM || !iboM) {
-        std::fprintf(stderr, "Failed to map transfer buffer: %s\n", SDL_GetError());
-        if (vboM) SDL_UnmapGPUTransferBuffer(device, vboT);
-        if (iboM) SDL_UnmapGPUTransferBuffer(device, iboT);
-        SDL_ReleaseGPUTransferBuffer(device, vboT);
-        SDL_ReleaseGPUTransferBuffer(device, iboT);
-        if (mesh.vbo) { SDL_ReleaseGPUBuffer(device, mesh.vbo); mesh.vbo = nullptr; }
-        if (mesh.ibo) { SDL_ReleaseGPUBuffer(device, mesh.ibo); mesh.ibo = nullptr; }
-        return;
+        std::fprintf(stderr, "uploadToPool: failed to map transfer buffers: %s\n", SDL_GetError());
+        if (vboM) SDL_UnmapGPUTransferBuffer(g_gpu.device, vboT);
+        if (iboM) SDL_UnmapGPUTransferBuffer(g_gpu.device, iboT);
+        SDL_ReleaseGPUTransferBuffer(g_gpu.device, vboT);
+        SDL_ReleaseGPUTransferBuffer(g_gpu.device, iboT);
+        return false;
     }
 
-    std::memcpy(vboM, mesh.vertices.data(), vboInfo.size);
-    std::memcpy(iboM, mesh.indices.data(), iboInfo.size);
-    SDL_UnmapGPUTransferBuffer(device, vboT);
-    SDL_UnmapGPUTransferBuffer(device, iboT);
+    std::memcpy(vboM, mesh.vertices.data(), vboBytes);
+    std::memcpy(iboM, mesh.indices.data(),  iboBytes);
+    SDL_UnmapGPUTransferBuffer(g_gpu.device, vboT);
+    SDL_UnmapGPUTransferBuffer(g_gpu.device, iboT);
 
-    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device);
-    if (!cmd) { std::fprintf(stderr, "SDL_AcquireGPUCommandBuffer failed: %s\n", SDL_GetError());
-        SDL_ReleaseGPUTransferBuffer(device, vboT); SDL_ReleaseGPUTransferBuffer(device, iboT); return; }
-
-    SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(cmd);
-    if (!copyPass) { std::fprintf(stderr, "SDL_BeginGPUCopyPass failed: %s\n", SDL_GetError());
-        SDL_CancelGPUCommandBuffer(cmd); SDL_ReleaseGPUTransferBuffer(device, vboT); SDL_ReleaseGPUTransferBuffer(device, iboT); return; }
-
-    SDL_GPUTransferBufferLocation vboSrc{}; vboSrc.transfer_buffer = vboT; vboSrc.offset = 0;
-    SDL_GPUBufferRegion vboDst{}; vboDst.buffer = mesh.vbo; vboDst.offset = 0; vboDst.size = vboInfo.size;
+    SDL_GPUTransferBufferLocation vboSrc{};
+    vboSrc.transfer_buffer = vboT;
+    vboSrc.offset = 0;
+    SDL_GPUBufferRegion vboDst{};
+    vboDst.buffer = g_meshPool.vbo;
+    vboDst.offset = slot.vertexOffset * sizeof(Vertex);
+    vboDst.size   = vboBytes;
     SDL_UploadToGPUBuffer(copyPass, &vboSrc, &vboDst, false);
 
-    SDL_GPUTransferBufferLocation iboSrc{}; iboSrc.transfer_buffer = iboT; iboSrc.offset = 0;
-    SDL_GPUBufferRegion iboDst{}; iboDst.buffer = mesh.ibo; iboDst.offset = 0; iboDst.size = iboInfo.size;
-    SDL_UploadToGPUBuffer(copyPass, &iboSrc, &iboDst, false);
-
-    SDL_EndGPUCopyPass(copyPass);
-    if (!SDL_SubmitGPUCommandBuffer(cmd))
-        std::fprintf(stderr, "SDL_SubmitGPUCommandBuffer failed during upload: %s\n", SDL_GetError());
-
-    SDL_ReleaseGPUTransferBuffer(device, vboT);
-    SDL_ReleaseGPUTransferBuffer(device, iboT);
-}
-
-// ── Batched GPU upload ─────────────────────────────────────────────────────
-// Appends upload commands to an existing copy pass (doesn't submit).
-// Caller manages the command buffer and releases transfer buffers afterwards.
-bool uploadMeshBatched(Mesh& mesh, SDL_GPUCopyPass* copyPass,
-                       std::vector<SDL_GPUTransferBuffer*>& transfers) {
-    SDL_GPUBufferCreateInfo vboInfo{}; vboInfo.size = static_cast<Uint32>(mesh.vertices.size() * sizeof(Vertex)); vboInfo.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
-    mesh.vbo = SDL_CreateGPUBuffer(device, &vboInfo);
-    SDL_GPUBufferCreateInfo iboInfo{}; iboInfo.size = static_cast<Uint32>(mesh.indices.size() * sizeof(uint32_t)); iboInfo.usage = SDL_GPU_BUFFERUSAGE_INDEX;
-    mesh.ibo = SDL_CreateGPUBuffer(device, &iboInfo);
-    if (!mesh.vbo || !mesh.ibo) {
-        if (mesh.vbo) { SDL_ReleaseGPUBuffer(device, mesh.vbo); mesh.vbo = nullptr; }
-        if (mesh.ibo) { SDL_ReleaseGPUBuffer(device, mesh.ibo); mesh.ibo = nullptr; }
-        return false;
-    }
-
-    SDL_GPUTransferBufferCreateInfo vboTI{}; vboTI.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD; vboTI.size = vboInfo.size;
-    SDL_GPUTransferBuffer* vboT = SDL_CreateGPUTransferBuffer(device, &vboTI);
-    SDL_GPUTransferBufferCreateInfo iboTI{}; iboTI.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD; iboTI.size = iboInfo.size;
-    SDL_GPUTransferBuffer* iboT = SDL_CreateGPUTransferBuffer(device, &iboTI);
-    if (!vboT || !iboT) {
-        if (vboT) SDL_ReleaseGPUTransferBuffer(device, vboT);
-        if (iboT) SDL_ReleaseGPUTransferBuffer(device, iboT);
-        if (mesh.vbo) { SDL_ReleaseGPUBuffer(device, mesh.vbo); mesh.vbo = nullptr; }
-        if (mesh.ibo) { SDL_ReleaseGPUBuffer(device, mesh.ibo); mesh.ibo = nullptr; }
-        return false;
-    }
-
-    void* vboM = SDL_MapGPUTransferBuffer(device, vboT, false);
-    void* iboM = SDL_MapGPUTransferBuffer(device, iboT, false);
-    if (!vboM || !iboM) {
-        if (vboM) SDL_UnmapGPUTransferBuffer(device, vboT);
-        if (iboM) SDL_UnmapGPUTransferBuffer(device, iboT);
-        SDL_ReleaseGPUTransferBuffer(device, vboT); SDL_ReleaseGPUTransferBuffer(device, iboT);
-        if (mesh.vbo) { SDL_ReleaseGPUBuffer(device, mesh.vbo); mesh.vbo = nullptr; }
-        if (mesh.ibo) { SDL_ReleaseGPUBuffer(device, mesh.ibo); mesh.ibo = nullptr; }
-        return false;
-    }
-
-    std::memcpy(vboM, mesh.vertices.data(), vboInfo.size);
-    std::memcpy(iboM, mesh.indices.data(), iboInfo.size);
-    SDL_UnmapGPUTransferBuffer(device, vboT);
-    SDL_UnmapGPUTransferBuffer(device, iboT);
-
-    SDL_GPUTransferBufferLocation vboSrc{}; vboSrc.transfer_buffer = vboT;
-    SDL_GPUBufferRegion vboDst{}; vboDst.buffer = mesh.vbo; vboDst.size = vboInfo.size;
-    SDL_UploadToGPUBuffer(copyPass, &vboSrc, &vboDst, false);
-
-    SDL_GPUTransferBufferLocation iboSrc{}; iboSrc.transfer_buffer = iboT;
-    SDL_GPUBufferRegion iboDst{}; iboDst.buffer = mesh.ibo; iboDst.size = iboInfo.size;
+    SDL_GPUTransferBufferLocation iboSrc{};
+    iboSrc.transfer_buffer = iboT;
+    iboSrc.offset = 0;
+    SDL_GPUBufferRegion iboDst{};
+    iboDst.buffer = g_meshPool.ibo;
+    iboDst.offset = slot.indexOffset * sizeof(uint32_t);
+    iboDst.size   = iboBytes;
     SDL_UploadToGPUBuffer(copyPass, &iboSrc, &iboDst, false);
 
     transfers.push_back(vboT);
     transfers.push_back(iboT);
+    return true;
+}
+
+// ── uploadMesh (immediate) ────────────────────────────────────────────────────
+bool uploadMesh(Mesh& mesh) {
+    uint32_t vc = static_cast<uint32_t>(mesh.vertices.size());
+    uint32_t ic = static_cast<uint32_t>(mesh.indices.size());
+    if (!g_meshPool.alloc(vc, ic, mesh.slot)) return false;
+
+    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(g_gpu.device);
+    if (!cmd) {
+        std::fprintf(stderr, "uploadMesh: SDL_AcquireGPUCommandBuffer failed: %s\n", SDL_GetError());
+        g_meshPool.free(mesh.slot); mesh.slot = {};
+        return false;
+    }
+    SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(cmd);
+    if (!copyPass) {
+        std::fprintf(stderr, "uploadMesh: SDL_BeginGPUCopyPass failed: %s\n", SDL_GetError());
+        SDL_CancelGPUCommandBuffer(cmd);
+        g_meshPool.free(mesh.slot); mesh.slot = {};
+        return false;
+    }
+    std::vector<SDL_GPUTransferBuffer*> transfers;
+    bool ok = uploadToPool(mesh, copyPass, transfers);
+    SDL_EndGPUCopyPass(copyPass);
+    if (ok) {
+        if (!SDL_SubmitGPUCommandBuffer(cmd))
+            std::fprintf(stderr, "uploadMesh: submit failed: %s\n", SDL_GetError());
+    } else {
+        SDL_CancelGPUCommandBuffer(cmd);
+        g_meshPool.free(mesh.slot); mesh.slot = {};
+    }
+    for (auto* t : transfers) SDL_ReleaseGPUTransferBuffer(g_gpu.device, t);
+    return ok;
+}
+
+// ── uploadMeshBatched ─────────────────────────────────────────────────────────
+bool uploadMeshBatched(Mesh& mesh, SDL_GPUCopyPass* copyPass,
+                       std::vector<SDL_GPUTransferBuffer*>& transfers) {
+    uint32_t vc = static_cast<uint32_t>(mesh.vertices.size());
+    uint32_t ic = static_cast<uint32_t>(mesh.indices.size());
+    if (!g_meshPool.alloc(vc, ic, mesh.slot)) return false;
+    if (!uploadToPool(mesh, copyPass, transfers)) {
+        g_meshPool.free(mesh.slot); mesh.slot = {};
+        return false;
+    }
     return true;
 }

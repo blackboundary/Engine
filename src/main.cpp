@@ -6,7 +6,8 @@
 // Controls: 0=fill, 1=wireframe, WASD=move, Space/Tab=up/down,
 //           Arrows=orbit player, ESC=toggle mouse lock, Q/E=roll,
 //           F1=toggle debug camera, F2=toggle horizon culling, F3=precision diagnostic,
-//           F4=pause sun, F5=camera transform
+//           F4=pause sun, F5=camera transform, F6=pool stats, F7=pool validate,
+//           F9=benchmark
 //
 // Main loop order:
 //   dt → stats reset → sun → queue snapshot → mouse look → events → roll →
@@ -25,30 +26,23 @@
 #include "pr_chunk.h"
 #include "pr_worker.h"
 #include "pr_render.h"
+#include "pr_config.h"
 
 #include <SDL3/SDL.h>
 #include <cstdio>
 #include <cstring>
-#include <mutex>
 
 // ── Screen dimensions (mutable, updated on window resize) ───────────────────
 int SCREEN_WIDTH  = 1280;
 int SCREEN_HEIGHT = 720;
 
-// ── Core constants (extern'd by other modules) ─────────────────────────────
-extern const int   GRID                  = 32;         // vertices per chunk edge
-extern const int   MAX_LEVEL             = 17;         // deepest quadtree level
-extern const float PLANET_RADIUS         = 600000.0f;  // metres
-extern const int   TARGET_FPS            = 60;
+// ── Frame timing constants (local to main) ──────────────────────────────────
 const double TARGET_FRAME_TIME    = 1000.0 / TARGET_FPS;  // ms
 const float SPLIT_BUDGET_MS       = 6.0f;    // max ms for LOD splits per frame
 const float SPLIT_BUDGET_MIN_MS   = 0.5f;    // minimum even under frame pressure
 const float SPLIT_BUDGET_MARGIN_MS= 1.0f;    // headroom before budget clamp
-extern const int   MAX_SPLITS_PER_FRAME  = 16;   // max background splits queued
-extern const int   NUM_MESH_WORKERS      = 8;    // background mesh gen threads
 
-// ── Camera / movement ──────────────────────────────────────────────────────
-float g_cameraSpeed    = 100.0f;   // base speed (2/3/4 keys adjust)
+// ── Movement constants ──────────────────────────────────────────────────────
 const float PLAYER_SPEED       = 60000.0f;
 const float MOUSE_SENSITIVITY  = 0.001f;
 const float ROLL_SPEED         = 1.0f;
@@ -56,32 +50,32 @@ const float ROLL_SPEED         = 1.0f;
 // ── Planet center (world origin) ────────────────────────────────────────────
 Vec3 planetCenter = {0, 0, 0};
 
-// ── Debug observer camera ───────────────────────────────────────────────────
-// F1 toggles debug mode: camera moves freely while LOD stays frozen at g_cullCam
-bool g_debugCamera = false;
-Transform g_cullCam = {};  // camera used for LOD/culling (frozen in debug mode)
-bool g_enableHorizonOcclusion = true;
-
-// ── Player (fixed on planet surface) ─────────────────────────────────────────
-Transform player = {
-    {0, 0, 60},     // cell: 600000/10000 = 60 (planet surface on +Z face)
-    {0, 0, 0},      // pos
-    {0, 0, -1},     // fwd
-    {1, 0, 0},      // right
-    {0, 1, 0}       // up
+// ── Player state ─────────────────────────────────────────────────────────────
+PlayerState g_player = {
+    {   // transform
+        {0, 0, 60},   // cell
+        {0, 0, 0},    // pos
+        {0, 0, -1},   // fwd
+        {1, 0, 0},    // right
+        {0, 1, 0}     // up
+    },
+    20.0f  // radius
 };
-float playerOrbitYaw    = 0.0f;
-float playerOrbitPitch  = 0.0f;
-float playerOrbitRadius = 600000.0f;
-float playerRadius      = 20.0f;
 
-// ── Camera (initial position near planet surface) ──────────────────────────
-Transform camera = {
-    {13, 26, 52},
-    {-1981.453125f, 4557.0f, 2928.656250f},
-    {0.885383f, 0.009654f, -0.464762f},
-    {0.261225f, -0.837331f, 0.480248f},
-    {0.384523f, 0.546611f, 0.743881f}
+// ── Camera state ─────────────────────────────────────────────────────────────
+CameraState g_cam = {
+    // camera (initial position near planet surface)
+    {
+        {13, 26, 52},
+        {-1981.453125f, 4557.0f, 2928.656250f},
+        {0.885383f, 0.009654f, -0.464762f},
+        {0.261225f, -0.837331f, 0.480248f},
+        {0.384523f, 0.546611f, 0.743881f}
+    },
+    {},      // cullCam (zeroed, set from camera after init)
+    false,   // debugCamera
+    true,    // enableHorizonOcclusion
+    100.0f   // speed
 };
 
 int main(int, char**)
@@ -95,18 +89,21 @@ int main(int, char**)
     SDL_Window* window = SDL_CreateWindow("Planet", SCREEN_WIDTH, SCREEN_HEIGHT, SDL_WINDOW_RESIZABLE);
     if (!window) { std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError()); SDL_Quit(); return 1; }
 
-    device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, false, NULL);
-    if (!device) { std::fprintf(stderr, "SDL_CreateGPUDevice failed: %s\n", SDL_GetError()); SDL_DestroyWindow(window); SDL_Quit(); return 1; }
+    g_gpu.device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, false, NULL);
+    if (!g_gpu.device) { std::fprintf(stderr, "SDL_CreateGPUDevice failed: %s\n", SDL_GetError()); SDL_DestroyWindow(window); SDL_Quit(); return 1; }
 
-    if (!SDL_ClaimWindowForGPUDevice(device, window))
+    if (!SDL_ClaimWindowForGPUDevice(g_gpu.device, window))
     {
         std::fprintf(stderr, "SDL_ClaimWindowForGPUDevice failed: %s\n", SDL_GetError());
-        SDL_DestroyGPUDevice(device); SDL_DestroyWindow(window); SDL_Quit(); return 1;
+        SDL_DestroyGPUDevice(g_gpu.device); SDL_DestroyWindow(window); SDL_Quit(); return 1;
     }
 
-    SDL_GPUTextureFormat swapFormat = SDL_GetGPUSwapchainTextureFormat(device, window);
+    SDL_GPUTextureFormat swapFormat = SDL_GetGPUSwapchainTextureFormat(g_gpu.device, window);
     if (!createPipelines(swapFormat))
         std::fprintf(stderr, "Pipeline creation failed. Rendering disabled until shaders are provided.\n");
+
+    if (!initRender())
+        std::fprintf(stderr, "initRender failed: mesh pool could not be created.\n");
 
     // Create depth texture
     {
@@ -116,18 +113,18 @@ int main(int, char**)
         depthInfo.width = SCREEN_WIDTH; depthInfo.height = SCREEN_HEIGHT;
         depthInfo.layer_count_or_depth = 1; depthInfo.num_levels = 1;
         depthInfo.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
-        depthTexture = SDL_CreateGPUTexture(device, &depthInfo);
-        if (!depthTexture) std::fprintf(stderr, "Failed to create depth texture: %s\n", SDL_GetError());
+        g_gpu.depthTexture = SDL_CreateGPUTexture(g_gpu.device, &depthInfo);
+        if (!g_gpu.depthTexture) std::fprintf(stderr, "Failed to create depth texture: %s\n", SDL_GetError());
     }
 
     initPlanet();
     initPlayer();
     startMeshWorker();
 
-    transform_recenter(&camera);
-    transform_orthonormalize(&camera);
+    transform_recenter(&g_cam.camera);
+    transform_orthonormalize(&g_cam.camera);
 
-    g_cullCam = camera;
+    g_cam.cullCam = g_cam.camera;
 
     bool running = true;
     bool mouseLocked = true;
@@ -144,6 +141,17 @@ int main(int, char**)
     double titleAvgMs = 0.0;
     char   titleBuf[256];
 
+    // ── Benchmark state ───────────────────────────────────────────────────────
+    enum class BenchState { Idle, Waiting, Sampling, Done };
+    BenchState benchState = BenchState::Idle;
+    static const int BENCH_CONVERGE_FRAMES = 30;   // stable frames before sampling
+    static const int BENCH_SAMPLE_FRAMES   = 120;  // frames to measure
+    int    benchStableFrames  = 0;
+    int    benchLastDrawCount = -1;
+    int    benchSampleCount   = 0;
+    double benchDrawSum = 0, benchDrawMin = 1e9, benchDrawMax = 0;
+    double benchSubSum  = 0, benchSubMin  = 1e9, benchSubMax  = 0;
+
     SDL_SetWindowRelativeMouseMode(window, true);
 
     while (running)
@@ -154,8 +162,11 @@ int main(int, char**)
         dt = static_cast<double>((currentTime - lastTime) * 1000 / SDL_GetPerformanceFrequency());
         double dtSeconds = dt / 1000.0;
 
-        // Reset per-frame stats
-        g_drawCalls = 0; g_triCount = 0; g_cullCount = 0; g_maxLOD = 0;
+        // Capture previous frame's update time for LOD budget, then reset counters.
+        // timeUpdateMs is intentionally NOT zeroed by reset() — it holds last frame's
+        // measurement so the budget headroom calculation can use it as a predictor.
+        float prevUpdateMs = g_frameStats.timeUpdateMs;
+        g_frameStats.reset();
 
         // Sun
         if (!g_sunPaused) g_sunAngle += static_cast<float>(dtSeconds) * SUN_ORBIT_SPEED;
@@ -163,19 +174,18 @@ int main(int, char**)
         MATH_VEC3_NORMALIZE(&sunDir);
 
         // Snapshot queue sizes
-        { std::lock_guard<std::mutex> lock(g_requestMutex); g_pendingRequests = static_cast<int>(g_requestQueue.size()); }
-        { std::lock_guard<std::mutex> lock(g_resultMutex);  g_readyResults = static_cast<int>(g_resultQueue.size()); }
+        WorkerStats wStats = workerGetStats();
 
         // Mouse look
         float dx, dy;
         SDL_GetRelativeMouseState(&dx, &dy);
         if (mouseLocked) {
             float yawAngle = -dx * MOUSE_SENSITIVITY;
-            MATH_ROTATE_AROUND(&camera.fwd, camera.up, yawAngle);
-            MATH_ROTATE_AROUND(&camera.right, camera.up, yawAngle);
+            MATH_ROTATE_AROUND(&g_cam.camera.fwd, g_cam.camera.up, yawAngle);
+            MATH_ROTATE_AROUND(&g_cam.camera.right, g_cam.camera.up, yawAngle);
             float pitchAngle = -dy * MOUSE_SENSITIVITY;
-            MATH_ROTATE_AROUND(&camera.fwd, camera.right, pitchAngle);
-            MATH_ROTATE_AROUND(&camera.up, camera.right, pitchAngle);
+            MATH_ROTATE_AROUND(&g_cam.camera.fwd, g_cam.camera.right, pitchAngle);
+            MATH_ROTATE_AROUND(&g_cam.camera.up, g_cam.camera.right, pitchAngle);
         }
 
         // Events
@@ -186,11 +196,11 @@ int main(int, char**)
             if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat)
             {
                 if      (e.key.key == SDLK_ESCAPE) { mouseLocked = !mouseLocked; SDL_SetWindowRelativeMouseMode(window, mouseLocked); }
-                else if (e.key.key == SDLK_1)      pipeline = wirePipeline;
-                else if (e.key.key == SDLK_0)      pipeline = fillPipeline;
-                else if (e.key.key == SDLK_2)      g_cameraSpeed = 100.0f;
-                else if (e.key.key == SDLK_3)      g_cameraSpeed = 1000.0f;
-                else if (e.key.key == SDLK_4)      g_cameraSpeed = 5000.0f;
+                else if (e.key.key == SDLK_1)      g_gpu.pipeline = g_gpu.wirePipeline;
+                else if (e.key.key == SDLK_0)      g_gpu.pipeline = g_gpu.fillPipeline;
+                else if (e.key.key == SDLK_2)      g_cam.speed = 100.0f;
+                else if (e.key.key == SDLK_3)      g_cam.speed = 1000.0f;
+                else if (e.key.key == SDLK_4)      g_cam.speed = 5000.0f;
                 else if (e.key.key == SDLK_W)      keyW = true;
                 else if (e.key.key == SDLK_S)      keyS = true;
                 else if (e.key.key == SDLK_A)      keyA = true;
@@ -200,26 +210,40 @@ int main(int, char**)
                 else if (e.key.key == SDLK_Q)      keyQ = true;
                 else if (e.key.key == SDLK_E)      keyE = true;
                 else if (e.key.key == SDLK_F1) {
-                    g_debugCamera = !g_debugCamera;
-                    if (g_debugCamera) g_cullCam = camera;
-                    else               camera = g_cullCam;
+                    g_cam.debugCamera = !g_cam.debugCamera;
+                    if (g_cam.debugCamera) g_cam.cullCam = g_cam.camera;
+                    else                   g_cam.camera  = g_cam.cullCam;
                 }
                 else if (e.key.key == SDLK_F2) {
-                    g_enableHorizonOcclusion = !g_enableHorizonOcclusion;
-                    std::printf("Horizon occlusion: %s\n", g_enableHorizonOcclusion ? "ON" : "OFF");
+                    g_cam.enableHorizonOcclusion = !g_cam.enableHorizonOcclusion;
+                    std::printf("Horizon occlusion: %s\n", g_cam.enableHorizonOcclusion ? "ON" : "OFF");
                 }
                 else if (e.key.key == SDLK_F3) printPrecisionDiagnostic();
                 else if (e.key.key == SDLK_F4) g_sunPaused = !g_sunPaused;
                 else if (e.key.key == SDLK_F5) {
-                    Vec3d absD = transform_absoluteD(&camera);
+                    Vec3d absD = transform_absoluteD(&g_cam.camera);
                     std::printf("\n=== Camera Transform ===\n");
-                    std::printf("  cell:  (%lld, %lld, %lld)\n", (long long)camera.cell.x, (long long)camera.cell.y, (long long)camera.cell.z);
-                    std::printf("  pos:   (%f, %f, %f)\n", camera.pos.x, camera.pos.y, camera.pos.z);
+                    std::printf("  cell:  (%lld, %lld, %lld)\n", (long long)g_cam.camera.cell.x, (long long)g_cam.camera.cell.y, (long long)g_cam.camera.cell.z);
+                    std::printf("  pos:   (%f, %f, %f)\n", g_cam.camera.pos.x, g_cam.camera.pos.y, g_cam.camera.pos.z);
                     std::printf("  absD:  (%.12f, %.12f, %.12f)\n", absD.x, absD.y, absD.z);
-                    std::printf("  fwd:   (%f, %f, %f)\n", camera.fwd.x, camera.fwd.y, camera.fwd.z);
-                    std::printf("  right: (%f, %f, %f)\n", camera.right.x, camera.right.y, camera.right.z);
-                    std::printf("  up:    (%f, %f, %f)\n", camera.up.x, camera.up.y, camera.up.z);
+                    std::printf("  fwd:   (%f, %f, %f)\n", g_cam.camera.fwd.x, g_cam.camera.fwd.y, g_cam.camera.fwd.z);
+                    std::printf("  right: (%f, %f, %f)\n", g_cam.camera.right.x, g_cam.camera.right.y, g_cam.camera.right.z);
+                    std::printf("  up:    (%f, %f, %f)\n", g_cam.camera.up.x, g_cam.camera.up.y, g_cam.camera.up.z);
                     std::printf("========================\n");
+                }
+                else if (e.key.key == SDLK_F6) printMeshPoolStats();
+                else if (e.key.key == SDLK_F7) g_meshPool.validate();
+                else if (e.key.key == SDLK_F9) {
+                    if (benchState == BenchState::Idle || benchState == BenchState::Done) {
+                        benchState        = BenchState::Waiting;
+                        benchStableFrames = 0;
+                        benchLastDrawCount = -1;
+                        benchSampleCount  = 0;
+                        benchDrawSum = benchDrawMin = benchDrawMax = 0;
+                        benchSubSum  = benchSubMin  = benchSubMax  = 0;
+                        benchDrawMin = benchSubMin = 1e9;
+                        std::printf("\n[BENCH] Starting — waiting for LOD to converge...\n");
+                    }
                 }
             }
             else if (e.type == SDL_EVENT_KEY_UP) {
@@ -239,55 +263,58 @@ int main(int, char**)
             float rollAngle = 0.0f;
             if (keyQ) rollAngle -= ROLL_SPEED * static_cast<float>(dtSeconds);
             if (keyE) rollAngle += ROLL_SPEED * static_cast<float>(dtSeconds);
-            MATH_ROTATE_AROUND(&camera.right, camera.fwd, rollAngle);
-            MATH_ROTATE_AROUND(&camera.up, camera.fwd, rollAngle);
+            MATH_ROTATE_AROUND(&g_cam.camera.right, g_cam.camera.fwd, rollAngle);
+            MATH_ROTATE_AROUND(&g_cam.camera.up, g_cam.camera.fwd, rollAngle);
         }
 
-        transform_orthonormalize(&camera);
+        transform_orthonormalize(&g_cam.camera);
 
-        // Speed / velocity
-        float speed = g_debugCamera ? g_cameraSpeed * 100.0f : g_cameraSpeed;
-        if (!g_debugCamera && (SDL_GetModState() & SDL_KMOD_SHIFT)) speed *= 10.0f;
+        // Speed / velocity — suppressed during benchmark
+        bool benchActive = (benchState == BenchState::Waiting || benchState == BenchState::Sampling);
+        float speed = g_cam.debugCamera ? g_cam.speed * 100.0f : g_cam.speed;
+        if (!g_cam.debugCamera && (SDL_GetModState() & SDL_KMOD_SHIFT)) speed *= 10.0f;
         Vec3 velocity = {0, 0, 0};
-        if (keyW)     velocity = velocity + camera.fwd   *  speed;
-        if (keyS)     velocity = velocity + camera.fwd   * (-speed);
-        if (keyD)     velocity = velocity + camera.right  *  speed;
-        if (keyA)     velocity = velocity + camera.right  * (-speed);
-        if (keySpace) velocity = velocity + camera.up     *  speed;
-        if (keyTab)   velocity = velocity + camera.up     * (-speed);
+        if (!benchActive) {
+            if (keyW)     velocity = velocity + g_cam.camera.fwd   *  speed;
+            if (keyS)     velocity = velocity + g_cam.camera.fwd   * (-speed);
+            if (keyD)     velocity = velocity + g_cam.camera.right  *  speed;
+            if (keyA)     velocity = velocity + g_cam.camera.right  * (-speed);
+            if (keySpace) velocity = velocity + g_cam.camera.up     *  speed;
+            if (keyTab)   velocity = velocity + g_cam.camera.up     * (-speed);
+        }
 
         float velocityMagnitude = MATH_VEC3_NORM_2(velocity);
         if (velocityMagnitude > speed)
             velocity = velocity * (speed / velocityMagnitude);
 
-        camera.pos = camera.pos + velocity * static_cast<float>(dtSeconds);
-        transform_recenter(&camera);
+        g_cam.camera.pos = g_cam.camera.pos + velocity * static_cast<float>(dtSeconds);
+        transform_recenter(&g_cam.camera);
 
         // Player on planet surface
         Vec3 surfPos = evalSurfacePos(POS_Z, 0.3f, 0.4f, MAX_LEVEL);
         Vec3 radDir = surfPos;
         MATH_VEC3_NORMALIZE(&radDir);
-        Vec3 playerAbsF = surfPos + radDir * (playerRadius * 0.5f);
+        Vec3 playerAbsF = surfPos + radDir * (g_player.radius * 0.5f);
         {
             Vec3d pAbsD = {(double)playerAbsF.x, (double)playerAbsF.y, (double)playerAbsF.z};
-            gridFromAbsoluteD(pAbsD, player.cell, player.pos);
+            gridFromAbsoluteD(pAbsD, g_player.transform.cell, g_player.transform.pos);
         }
 
         // Cull camera sync
-        if (!g_debugCamera) g_cullCam = camera;
+        if (!g_cam.debugCamera) g_cam.cullCam = g_cam.camera;
 
         // Build per-frame context
         FrameContext ctx;
-        ctx.cullCam   = g_cullCam;
-        ctx.renderCam = camera;
+        ctx.cullCam   = g_cam.cullCam;
+        ctx.renderCam = g_cam.camera;
         ctx.sunDir    = sunDir;
         {
             float aspect = static_cast<float>(SCREEN_WIDTH) / static_cast<float>(SCREEN_HEIGHT);
-            Vec3d absD = transform_absoluteD(&g_cullCam);
+            Vec3d absD = transform_absoluteD(&g_cam.cullCam);
             ctx.cullCamAbsF = {(float)absD.x, (float)absD.y, (float)absD.z};
 
             float tanHalfFov = tanf(45.0f * MATH_PI / 360.0f);
-            buildViewMatrix(ctx.cullViewMat, ctx.cullCamAbsF, g_cullCam.fwd, g_cullCam.up, g_cullCam.right);
+            buildViewMatrix(ctx.cullViewMat, ctx.cullCamAbsF, g_cam.cullCam.fwd, g_cam.cullCam.up, g_cam.cullCam.right);
             ctx.satXNear = aspect * 1.0f * tanHalfFov;
             ctx.satYNear =          1.0f * tanHalfFov;
         }
@@ -295,8 +322,8 @@ int main(int, char**)
         // LOD update
         {
             ctx.cameraAltitude = cameraAltitude();
-            ScopedTimer _t(&g_timeUpdateMs);
-            float headroom = static_cast<float>(TARGET_FRAME_TIME) - static_cast<float>(dt) + g_timeUpdateMs;
+            ScopedTimer _t(&g_frameStats.timeUpdateMs);
+            float headroom = static_cast<float>(TARGET_FRAME_TIME) - static_cast<float>(dt) + prevUpdateMs;
             float budgetMs = headroom - SPLIT_BUDGET_MARGIN_MS;
             float budgetCapMs = SPLIT_BUDGET_MS;
             if (budgetMs > budgetCapMs) budgetMs = budgetCapMs;
@@ -307,7 +334,7 @@ int main(int, char**)
         }
 
         // Render
-        SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device);
+        SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(g_gpu.device);
         if (!cmd) { std::fprintf(stderr, "SDL_AcquireGPUCommandBuffer failed: %s\n", SDL_GetError()); break; }
 
         SDL_GPUTexture* swap = nullptr;
@@ -322,7 +349,7 @@ int main(int, char**)
         colorTarget.store_op = SDL_GPU_STOREOP_STORE;
 
         SDL_GPUDepthStencilTargetInfo depthTarget{};
-        depthTarget.texture = depthTexture;
+        depthTarget.texture = g_gpu.depthTexture;
         depthTarget.clear_depth = 0.0f;
         depthTarget.load_op = SDL_GPU_LOADOP_CLEAR;
         depthTarget.store_op = SDL_GPU_STOREOP_DONT_CARE;
@@ -333,7 +360,7 @@ int main(int, char**)
         if (!pass) { std::fprintf(stderr, "SDL_BeginGPURenderPass failed: %s\n", SDL_GetError()); SDL_CancelGPUCommandBuffer(cmd); break; }
 
         {
-            ScopedTimer _t(&g_timeDrawMs);
+            ScopedTimer _t(&g_frameStats.timeDrawMs);
             float aspect = static_cast<float>(SCREEN_WIDTH) / static_cast<float>(SCREEN_HEIGHT);
             drawPlanet(pass, cmd, aspect, ctx);
             drawPlayer(pass, cmd, aspect, ctx);
@@ -342,33 +369,96 @@ int main(int, char**)
         SDL_EndGPURenderPass(pass);
 
         {
-            ScopedTimer _t(&g_timeSubmitMs);
+            ScopedTimer _t(&g_frameStats.timeSubmitMs);
             if (!SDL_SubmitGPUCommandBuffer(cmd))
             { std::fprintf(stderr, "SDL_SubmitGPUCommandBuffer failed: %s\n", SDL_GetError()); break; }
         }
 
-        // Title bar stats
+        // Title bar stats + frame breakdown
         titleAccum += dt;
         titleFrames++;
         if (titleAccum >= 500.0) {
             titleAvgMs = titleAccum / titleFrames;
+
+            float total  = g_frameStats.timeUpdateMs + g_frameStats.timeDrawMs
+                         + g_frameStats.timeSubmitMs + g_frameStats.timeUploadMs;
+            float budget = static_cast<float>(TARGET_FRAME_TIME);
+            std::printf("=== Frame Breakdown ===\n");
+            std::printf("  update:  %5.2f ms  (LOD tree traversal)\n", g_frameStats.timeUpdateMs);
+            std::printf("  draw:    %5.2f ms  (command recording)\n",  g_frameStats.timeDrawMs);
+            std::printf("  submit:  %5.2f ms  (GPU submit)\n",         g_frameStats.timeSubmitMs);
+            std::printf("  upload:  %5.2f ms  (mesh uploads)\n",       g_frameStats.timeUploadMs);
+            std::printf("  total:   %5.2f ms / %.1f ms budget\n",      total, budget);
+            std::printf("=======================\n");
+
+            float util = meshPoolUtilization();
+            const char* poolWarn = util > 0.95f ? "!CRIT" : util > 0.80f ? "!WARN" : "";
             std::snprintf(titleBuf, sizeof(titleBuf),
-                "Planet%s | %.1f ms | %d FPS | %d draws | %d tris | lvl %d/%d | alt %.1f",
-                g_debugCamera ? " [DEBUG]" : "",
+                "Planet%s | %.1f ms | %d FPS | %d draws | %d tris | lvl %d/%d | alt %.1f | pool:%d%%%s",
+                g_cam.debugCamera ? " [DEBUG]" : "",
                 titleAvgMs, static_cast<int>(1000.0 / titleAvgMs),
-                g_drawCalls, g_triCount, g_maxLOD, MAX_LEVEL, ctx.cameraAltitude);
+                g_frameStats.drawCalls, g_frameStats.triCount, g_frameStats.maxLOD, MAX_LEVEL, ctx.cameraAltitude,
+                static_cast<int>(util * 100.0f + 0.5f), poolWarn);
             SDL_SetWindowTitle(window, titleBuf);
-            std::printf("draws=%d culled=%d tris=%d lvl=%d/%d lod=%.2f draw=%.2f sub=%.2f q=%d rdy=%d up=%d vsp=%d alt=%.1f cell=(%lld,%lld,%lld) pos=(%.0f,%.0f,%.0f)\n",
-                g_drawCalls, g_cullCount, g_triCount,
-                g_maxLOD, MAX_LEVEL,
-                g_timeUpdateMs, g_timeDrawMs, g_timeSubmitMs,
-                g_pendingRequests, g_readyResults, g_uploadsThisFrame,
-                (int)g_validSplitParents.size(),
-                ctx.cameraAltitude,
-                (long long)camera.cell.x, (long long)camera.cell.y, (long long)camera.cell.z,
-                camera.pos.x, camera.pos.y, camera.pos.z);
+
             titleAccum = 0.0;
             titleFrames = 0;
+        }
+
+        // ── Benchmark tick ────────────────────────────────────────────────────
+        if (benchState == BenchState::Waiting) {
+            // Wait for queue empty + draw count stable for BENCH_CONVERGE_FRAMES
+            if (wStats.pendingRequests == 0 && wStats.readyResults == 0 &&
+                g_frameStats.drawCalls == benchLastDrawCount) {
+                benchStableFrames++;
+            } else {
+                benchStableFrames = 0;
+                benchLastDrawCount = g_frameStats.drawCalls;
+            }
+            if (benchStableFrames >= BENCH_CONVERGE_FRAMES) {
+                benchState = BenchState::Sampling;
+                std::printf("[BENCH] LOD converged at %d draws. Sampling %d frames...\n",
+                    g_frameStats.drawCalls, BENCH_SAMPLE_FRAMES);
+            }
+            // Update title to show waiting state
+            std::snprintf(titleBuf, sizeof(titleBuf),
+                "Planet%s | BENCH WAITING (stable %d/%d)",
+                g_cam.debugCamera ? " [DEBUG]" : "",
+                benchStableFrames, BENCH_CONVERGE_FRAMES);
+            SDL_SetWindowTitle(window, titleBuf);
+        }
+        else if (benchState == BenchState::Sampling) {
+            double draw = static_cast<double>(g_frameStats.timeDrawMs);
+            double sub  = static_cast<double>(g_frameStats.timeSubmitMs);
+            benchDrawSum += draw; if (draw < benchDrawMin) benchDrawMin = draw; if (draw > benchDrawMax) benchDrawMax = draw;
+            benchSubSum  += sub;  if (sub  < benchSubMin)  benchSubMin  = sub;  if (sub  > benchSubMax)  benchSubMax  = sub;
+            benchSampleCount++;
+
+            // Update title with live progress
+            std::snprintf(titleBuf, sizeof(titleBuf),
+                "Planet%s | BENCH %d/%d | draw %.2f sub %.2f",
+                g_cam.debugCamera ? " [DEBUG]" : "",
+                benchSampleCount, BENCH_SAMPLE_FRAMES,
+                benchDrawSum / benchSampleCount,
+                benchSubSum  / benchSampleCount);
+            SDL_SetWindowTitle(window, titleBuf);
+
+            if (benchSampleCount >= BENCH_SAMPLE_FRAMES) {
+                benchState = BenchState::Done;
+                double drawAvg = benchDrawSum / benchSampleCount;
+                double subAvg  = benchSubSum  / benchSampleCount;
+                std::printf("\n=== BENCHMARK RESULTS ===\n");
+                std::printf("  draws:  %d   tris: %d   frames: %d\n",
+                    g_frameStats.drawCalls, g_frameStats.triCount, benchSampleCount);
+                std::printf("  draw (CPU cmd record):\n");
+                std::printf("    avg %.3f ms   min %.3f ms   max %.3f ms\n",
+                    drawAvg, benchDrawMin, benchDrawMax);
+                std::printf("  sub  (GPU submit):\n");
+                std::printf("    avg %.3f ms   min %.3f ms   max %.3f ms\n",
+                    subAvg, benchSubMin, benchSubMax);
+                std::printf("  total avg: %.3f ms\n", drawAvg + subAvg);
+                std::printf("=========================\n\n");
+            }
         }
 
         // Frame cap
@@ -378,19 +468,23 @@ int main(int, char**)
         if (sleepTimeMs > 0) SDL_Delay(static_cast<Uint32>(sleepTimeMs));
 
         // Deferred GPU upload (after sleep so GPU is idle)
-        pollSplitResults();
+        {
+            ScopedTimer _t(&g_frameStats.timeUploadMs);
+            pollSplitResults();
+        }
 
         bool const windowSizeChanged = SDL_GetWindowSize(window, &SCREEN_WIDTH, &SCREEN_HEIGHT);
-        updateDepthTextureUponWindowResize(&depthTexture, device, windowSizeChanged);
-        if (!depthTexture) { std::fprintf(stderr, "Depth texture lost after resize: %s\n", SDL_GetError()); break; }
+        updateDepthTextureUponWindowResize(&g_gpu.depthTexture, g_gpu.device, windowSizeChanged);
+        if (!g_gpu.depthTexture) { std::fprintf(stderr, "Depth texture lost after resize: %s\n", SDL_GetError()); break; }
     }
 
     stopMeshWorker();
-    if (depthTexture) SDL_ReleaseGPUTexture(device, depthTexture);
-    if (fillPipeline) SDL_ReleaseGPUGraphicsPipeline(device, fillPipeline);
-    if (wirePipeline) SDL_ReleaseGPUGraphicsPipeline(device, wirePipeline);
-    SDL_ReleaseWindowFromGPUDevice(device, window);
-    SDL_DestroyGPUDevice(device);
+    destroyRender();
+    if (g_gpu.depthTexture) SDL_ReleaseGPUTexture(g_gpu.device, g_gpu.depthTexture);
+    if (g_gpu.fillPipeline) SDL_ReleaseGPUGraphicsPipeline(g_gpu.device, g_gpu.fillPipeline);
+    if (g_gpu.wirePipeline) SDL_ReleaseGPUGraphicsPipeline(g_gpu.device, g_gpu.wirePipeline);
+    SDL_ReleaseWindowFromGPUDevice(g_gpu.device, window);
+    SDL_DestroyGPUDevice(g_gpu.device);
     SDL_DestroyWindow(window);
     SDL_Quit();
     return 0;

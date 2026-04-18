@@ -1,10 +1,11 @@
 // ══════════════════════════════════════════════════════════════════════════════
 // pr_render.h — Rendering: MVP, Draw Commands, GPU Pipeline, Diagnostics
 //
-// MVP construction:
-//   buildMVPEx             — explicit camera pos/basis (for absolute-float culling)
-//   buildCameraRelativeMVP — rotation-only view + gridOffset model translation
-//                            (preserves float precision at planet scale)
+// UBO layout (split for reduced per-draw push cost):
+//   FrameUBO  (set=1, binding=0) — pushed once per frame:
+//             viewProj (rotation-only VP), sunDir, baseColor
+//   ChunkUBO  (set=1, binding=1) — pushed per draw (16 bytes):
+//             chunkOffset (gridOffset of chunk center from camera)
 //
 // All projection uses reversed-Z infinite far plane: near→1, ∞→0.
 // Depth compare = GREATER.
@@ -12,32 +13,77 @@
 // GPU pipelines: fill (solid) + wire (wireframe), toggled at runtime.
 // Vertex layout: pos/normal/elevation/radial (see pr_mesh.h Vertex).
 //
+// MeshPool is initialized in initRender() and destroyed in destroyRender().
+//
 // Dependencies: pr_math.h, pr_grid.h, pr_mesh.h, SDL_gpu.h
 // ══════════════════════════════════════════════════════════════════════════════
 #pragma once
 
 #include "pr_math.h"
 #include "pr_grid.h"
+#include "pr_transform.h"
 #include "pr_mesh.h"
 #include "pr_frame.h"
+#include "pr_config.h"
 #include <SDL3/SDL_gpu.h>
 
 struct Chunk;
 
-// ── Vertex uniform buffer (std140 layout) ────────────────────────────────────
-struct VertexUBO {
-    float mvp[16];       // model-view-projection matrix
-    float params[4];     // [0]=planetRadius/playerScale, [1..3]=sunDir
-    float baseColor[4];  // non-zero overrides terrain color (used for player marker)
+// ── Per-frame uniform (pushed once per frame, set=1 binding=0) ───────────────
+struct FrameUBO {
+    float viewProj[16];  // rotation-only view-projection matrix
+    float params[4];     // [0]=unused, [1..3]=sunDir
+    float baseColor[4];  // non-zero overrides terrain color (player marker)
 };
 
-// ── GPU globals ──────────────────────────────────────────────────────────────
-extern SDL_GPUDevice* device;
-extern SDL_GPUGraphicsPipeline* fillPipeline;   // solid fill
-extern SDL_GPUGraphicsPipeline* wirePipeline;   // wireframe
-extern SDL_GPUGraphicsPipeline* pipeline;       // currently active (fill or wire)
-extern SDL_GPUBuffer* cameraBuffer;
-extern SDL_GPUTexture* depthTexture;
+// ── Per-chunk uniform (pushed per draw, set=1 binding=1, 16 bytes) ───────────
+struct ChunkUBO {
+    float offset[4];     // xyz = gridOffset(chunkCenter, cameraPos), w = unused
+};
+
+// ── Per-frame stats ──────────────────────────────────────────────────────────
+struct FrameStats {
+    int   drawCalls    = 0;
+    int   triCount     = 0;
+    int   cullCount    = 0;
+    int   maxLOD       = 0;
+    float timeUpdateMs = 0.0f;
+    float timeDrawMs   = 0.0f;
+    float timeSubmitMs = 0.0f;
+    float timeUploadMs = 0.0f;
+
+    // Resets per-frame counters only. Timer fields (timeUpdateMs etc.) are NOT
+    // reset — they persist as previous-frame measurements used by the LOD budget.
+    void reset() { drawCalls = triCount = cullCount = maxLOD = 0; }
+};
+extern FrameStats g_frameStats;
+
+// ── GPU state ────────────────────────────────────────────────────────────────
+struct RenderGPUState {
+    SDL_GPUDevice*            device       = nullptr;
+    SDL_GPUGraphicsPipeline*  fillPipeline = nullptr;
+    SDL_GPUGraphicsPipeline*  wirePipeline = nullptr;
+    SDL_GPUGraphicsPipeline*  pipeline     = nullptr;
+    SDL_GPUTexture*           depthTexture = nullptr;
+};
+extern RenderGPUState g_gpu;
+
+// ── Player state ─────────────────────────────────────────────────────────────
+struct PlayerState {
+    Transform transform;
+    float     radius = 20.0f;
+};
+extern PlayerState g_player;
+
+// ── Camera state ─────────────────────────────────────────────────────────────
+struct CameraState {
+    Transform camera;
+    Transform cullCam;
+    bool      debugCamera            = false;
+    bool      enableHorizonOcclusion = true;
+    float     speed                  = 100.0f;
+};
+extern CameraState g_cam;
 
 // ── Screen dimensions ────────────────────────────────────────────────────────
 extern int SCREEN_WIDTH;
@@ -45,17 +91,7 @@ extern int SCREEN_HEIGHT;
 
 // ── Sun ──────────────────────────────────────────────────────────────────────
 extern float g_sunAngle;
-extern const float SUN_ORBIT_SPEED;  // radians per second
 extern bool g_sunPaused;
-
-// ── Per-frame stats ──────────────────────────────────────────────────────────
-extern int g_drawCalls;
-extern int g_triCount;
-extern int g_cullCount;       // chunks culled by frustum test
-extern int g_maxLOD;          // deepest LOD level drawn this frame
-extern float g_timeUpdateMs;  // LOD update time
-extern float g_timeDrawMs;    // draw pass time
-extern float g_timeSubmitMs;  // GPU submit time
 
 // ── Scoped CPU timer (RAII) ──────────────────────────────────────────────────
 struct ScopedTimer {
@@ -65,24 +101,32 @@ struct ScopedTimer {
     ~ScopedTimer();
 };
 
-// ── MVP functions ────────────────────────────────────────────────────────────
+// ── VP matrix (rotation-only view * projection) ──────────────────────────────
+// Used for the FrameUBO — no camera translation baked in.
+void buildViewProjRotation(float* m, float aspect,
+                           const Vec3& fwd, const Vec3& up, const Vec3& right);
+
+// Legacy full MVP (used for player marker and diagnostics)
 void buildMVPEx(float* m, float aspect, const Vec3& pos, const Vec3& fwd,
                 const Vec3& up, const Vec3& right);
-// Camera-relative MVP: rotation-only view + gridOffset as model translation.
-// Keeps large world coordinates out of the float MVP matrix.
+
 void buildCameraRelativeMVP(float* m, float aspect,
                             const GridCell& objectCell, const Vec3& objectLocal,
                             const Vec3& fwd, const Vec3& up, const Vec3& right,
                             const GridCell& camCell, const Vec3& camLocal);
 
 // ── Drawing ──────────────────────────────────────────────────────────────────
-void drawMesh(SDL_GPURenderPass* pass, const Mesh& mesh);
 void drawChunk(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, float aspect, Chunk* c, const FrameContext& ctx);
 void drawPlanet(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, float aspect, const FrameContext& ctx);
 void drawPlayer(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, float aspect, const FrameContext& ctx);
 
-// ── Init ─────────────────────────────────────────────────────────────────────
+// ── Init / destroy ────────────────────────────────────────────────────────────
 void initPlayer();
+void resetPlayer();  // free player mesh GPU resources
+// initRender: creates mesh pool. Call after SDL_GPUDevice is created.
+bool initRender();
+// destroyRender: releases mesh pool GPU buffers.
+void destroyRender();
 
 // ── GPU setup ────────────────────────────────────────────────────────────────
 SDL_GPUShader* loadShader(const char* path, SDL_GPUShaderStage stage, Uint32 numUniformBuffers = 0);
@@ -90,9 +134,7 @@ bool createPipelines(SDL_GPUTextureFormat format);
 void updateDepthTextureUponWindowResize(SDL_GPUTexture** depthTexture, SDL_GPUDevice* device, bool windowSizeChanged);
 
 // ── Frustum extraction ───────────────────────────────────────────────────────
-// Gribb/Hartmann method: extract 6 planes from MVP matrix
 void extractFrustumPlanes(float* mvp, Vec4* planes);
 
 // ── Diagnostics ──────────────────────────────────────────────────────────────
-void printPrecisionDiagnostic();  // F3: floating-origin debug dump
-void printCompass();               // ASCII heading display
+void printPrecisionDiagnostic();

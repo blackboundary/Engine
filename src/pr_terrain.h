@@ -38,9 +38,48 @@ struct BiomeWeights {
     float oceanW, lowlandW, plainW, hillW, plateauW, mountainW, ruggedW;
 };
 
+// ── Terrain configuration (mutable at runtime) ───────────────────────────────
+struct TerrainConfig {
+    // Noise shape
+    float noiseScale    = 2.5f;
+    float maxHeight     = 8000.0f;
+    int   noiseOctaves  = 14;
+    float warpStrength  = 0.4f;
+    float ridgeWeight   = 0.6f;
+    float seaLevel      = -0.02f;
+    float seaSqrtMul    = 0.35f;
+    // Biome boundary elevation thresholds
+    float lowStart      = -0.03f;
+    float lowEnd        = 0.05f;
+    float hillStart     = 0.04f;
+    float hillEnd       = 0.16f;
+    float platStart     = 0.10f;
+    float platEnd       = 0.22f;
+    float mtStart       = 0.18f;
+    float mtEnd         = 0.36f;
+    // Temperature and continent influence weights
+    float tempWeight    = 0.30f;
+    float contWeight    = 0.75f;
+    float tectWeight    = 0.35f;
+    // Ocean floor profile depths
+    float shelfDepth    = -0.02f;
+    float slopeDepth    = -0.15f;
+    float abyssDepth    = -0.35f;
+    // Mountain shape
+    float piedmontMax   = 0.10f;
+    float mtAmplBase    = 0.95f;
+    float mtAmplVar     = 0.35f;
+    // Terracing + base noise frequencies
+    float terraceBig    = 10.0f;
+    float terraceSmall  = 28.0f;
+    float contFreq      = 1.20f;
+    float tectFreq      = 1.40f;
+};
+extern TerrainConfig g_terrain;
+
 // ── Main terrain entry points ────────────────────────────────────────────────
 
-// Normalized terrain height from unit-sphere direction (x,y,z scaled by g_noiseScale).
+// Normalized terrain height from unit-sphere direction (x,y,z scaled by g_terrain.noiseScale).
 // chunkLevel controls LOD-aware octave capping.
 float terrain(float x, float y, float z, int chunkLevel);
 

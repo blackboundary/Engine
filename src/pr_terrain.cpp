@@ -19,49 +19,15 @@
 // Configuration globals (mutable at runtime) are defined at the top.
 // ══════════════════════════════════════════════════════════════════════════════
 #include "pr_terrain.h"
+#include "pr_render.h"
 #include "pr_noise.h"
 #include "pr_transform.h"
+#include "pr_config.h"
 
-// ── Terrain configuration (mutable at runtime) ───────────────────────────────
-// Noise shape
-float g_noiseScale      = 2.5f;
-float g_maxHeight       = 8000.0f;
-int   g_noiseOctaves    = 14;
-float g_warpStrength    = 0.4f;
-float g_ridgeWeight     = 0.6f;
-float g_seaLevel        = -0.02f;
-float g_seaSqrtMul      = 0.35f;
-// Biome boundary elevation thresholds (overlapping → soft transitions)
-float g_lowStart        = -0.03f;
-float g_lowEnd          = 0.05f;
-float g_hillStart       = 0.04f;
-float g_hillEnd         = 0.16f;
-float g_platStart       = 0.10f;
-float g_platEnd         = 0.22f;
-float g_mtStart         = 0.18f;
-float g_mtEnd           = 0.36f;
-// Temperature and continent influence weights
-float g_tempWeight      = 0.30f;
-float g_contWeight      = 0.75f;
-float g_tectWeight      = 0.35f;
-// Ocean floor profile depths
-float g_shelfDepth      = -0.02f;
-float g_slopeDepth      = -0.15f;
-float g_abyssDepth      = -0.35f;
-// Mountain shape
-float g_piedmontMax     = 0.10f;
-float g_mtAmplBase      = 0.95f;
-float g_mtAmplVar       = 0.35f;
-// Terracing + base noise frequencies
-float g_terraceBig      = 10.0f;
-float g_terraceSmall    = 28.0f;
-float g_contFreq        = 1.20f;
-float g_tectFreq        = 1.40f;
+// ── Terrain configuration ─────────────────────────────────────────────────────
+TerrainConfig g_terrain;
 
 // ── Constants ────────────────────────────────────────────────────────────────
-extern const int MAX_LEVEL;
-extern const float PLANET_RADIUS;
-extern Transform camera;
 extern Vec3 planetCenter;
 
 // Max slope on walkable terrain = tan(35°) ≈ 0.700
@@ -90,13 +56,13 @@ Vec3 faceToCube(Face face, float u, float v) {
 // Low-frequency Perlin layers with fixed offsets for decorrelation.
 static LargeScaleSignals evalLargeScaleSignals(float x, float y, float z) {
     LargeScaleSignals ls;
-    float cf = g_contFreq;
+    float cf = g_terrain.contFreq;
     float cont0 = perlin3d(x * cf,              y * cf,              z * cf             );
     float cont1 = perlin3d(x * cf*2.0f + 31.7f, y * cf*2.0f + 18.3f, z * cf*2.0f + 42.6f) * 0.5f;
     float cont2 = perlin3d(x * cf*4.0f + 67.4f, y * cf*4.0f + 54.1f, z * cf*4.0f + 83.9f) * 0.25f;
     ls.continent = (cont0 + cont1 + cont2) / 1.75f;
 
-    float tf = g_tectFreq;
+    float tf = g_terrain.tectFreq;
     float tects0 = perlin3d(x * tf         + 7.3f,  y * tf         + 94.2f, z * tf         + 53.8f);
     float tects1 = perlin3d(x * tf*2.0f + 44.1f,    y * tf*2.0f + 17.6f,   z * tf*2.0f + 31.4f  ) * 0.5f;
     float tects2 = perlin3d(x * tf*4.0f + 72.9f,    y * tf*4.0f + 38.5f,   z * tf*4.0f + 61.2f  ) * 0.25f;
@@ -113,18 +79,18 @@ static LargeScaleSignals evalLargeScaleSignals(float x, float y, float z) {
 // Smooth transitions between 6 biome zones based on elevInput.
 // Mountain boundary is additionally perturbed by multi-octave noise.
 static BiomeWeights evalBiomeWeights(const LargeScaleSignals& ls, float x, float y, float z) {
-    float elevInput = ls.continent * g_contWeight + ls.tectonics * g_tectWeight;
+    float elevInput = ls.continent * g_terrain.contWeight + ls.tectonics * g_terrain.tectWeight;
 
     float t_ol = smoothstep(-0.35f, -0.08f,    elevInput);
-    float t_lp = smoothstep(g_lowStart,  g_lowEnd,  elevInput);
-    float t_ph = smoothstep(g_hillStart, g_hillEnd, elevInput);
-    float t_hp = smoothstep(g_platStart, g_platEnd, elevInput);
+    float t_lp = smoothstep(g_terrain.lowStart,  g_terrain.lowEnd,  elevInput);
+    float t_ph = smoothstep(g_terrain.hillStart, g_terrain.hillEnd, elevInput);
+    float t_hp = smoothstep(g_terrain.platStart, g_terrain.platEnd, elevInput);
 
     float mtBoundaryNoise =
           perlin3d(x * 2.2f + 150.0f, y * 2.2f + 260.0f, z * 2.2f + 370.0f) * 0.14f
         + perlin3d(x * 4.5f + 220.0f, y * 4.5f + 330.0f, z * 4.5f + 440.0f) * 0.08f
         + perlin3d(x * 8.0f + 310.0f, y * 8.0f + 420.0f, z * 8.0f + 530.0f) * 0.04f;
-    float t_pm = smoothstep(g_mtStart, g_mtEnd, elevInput + mtBoundaryNoise);
+    float t_pm = smoothstep(g_terrain.mtStart, g_terrain.mtEnd, elevInput + mtBoundaryNoise);
 
     BiomeWeights bw;
     bw.mountainW = t_pm;
@@ -141,8 +107,7 @@ static BiomeWeights evalBiomeWeights(const LargeScaleSignals& ls, float x, float
 // Two-level cascaded warp: first level offsets, second level adds smaller
 // perturbation to the already-warped coords.  warpMod provides spatially-
 // varying strength to avoid uniform distortion.
-static Vec3 evalDomainWarp(float x, float y, float z, float warpStrength) {
-    float warpMod = 0.5f + 0.7f * perlin3d(x * 0.55f + 200.0f, y * 0.55f + 200.0f, z * 0.55f + 200.0f);
+static Vec3 evalDomainWarp(float x, float y, float z, float warpStrength) {    float warpMod = 0.5f + 0.7f * perlin3d(x * 0.55f + 200.0f, y * 0.55f + 200.0f, z * 0.55f + 200.0f);
     float warpStr = warpStrength * warpMod;
 
     float w1x = warpStr * perlin3d(x + 5.2f, y + 1.3f, z + 9.7f);
@@ -161,8 +126,8 @@ static Vec3 evalDomainWarp(float x, float y, float z, float warpStrength) {
 // chunkLevel drives LOD-aware octave capping: coarse chunks use fewer octaves.
 float terrain(float x, float y, float z, int chunkLevel) {
     // LOD octave cap: linearly scale max octaves with chunk level
-    int maxOct = 3 + (chunkLevel * g_noiseOctaves) / (MAX_LEVEL - 3);
-    if (maxOct > g_noiseOctaves) maxOct = g_noiseOctaves;
+    int maxOct = 3 + (chunkLevel * g_terrain.noiseOctaves) / (MAX_LEVEL - 3);
+    if (maxOct > g_terrain.noiseOctaves) maxOct = g_terrain.noiseOctaves;
 
     LargeScaleSignals ls = evalLargeScaleSignals(x, y, z);
     float tectonics   = ls.tectonics;
@@ -178,19 +143,19 @@ float terrain(float x, float y, float z, int chunkLevel) {
     float mountainW = bw.mountainW;
     float ruggedW   = bw.ruggedW;
 
-    Vec3 warped = evalDomainWarp(x, y, z, g_warpStrength);
+    Vec3 warped = evalDomainWarp(x, y, z, g_terrain.warpStrength);
     float wx = warped.x, wy = warped.y, wz = warped.z;
 
     // Stage 4: per-biome height generators (warped coordinates)
-    float elevInput = ls.continent * g_contWeight + ls.tectonics * g_tectWeight;
+    float elevInput = ls.continent * g_terrain.contWeight + ls.tectonics * g_terrain.tectWeight;
 
     // 4a. Ocean: shelf → slope → abyss profile
     int oceanOct = (maxOct < 6) ? maxOct : 6;  // ocean doesn't need fine detail
     float oceanNoise = fbmP(wx, wy, wz, oceanOct, 0.38f);
     float depthT = smoothstep(-0.08f, -0.35f, elevInput);
-    float shelfH = g_shelfDepth + oceanNoise * 0.03f;
-    float slopeH = g_slopeDepth + oceanNoise * 0.04f + tectonics * 0.10f;
-    float abyssH = g_abyssDepth + oceanNoise * 0.08f + tectonics * 0.20f;
+    float shelfH = g_terrain.shelfDepth + oceanNoise * 0.03f;
+    float slopeH = g_terrain.slopeDepth + oceanNoise * 0.04f + tectonics * 0.10f;
+    float abyssH = g_terrain.abyssDepth + oceanNoise * 0.08f + tectonics * 0.20f;
     float shelfToSlope = smoothstep(0.0f, 0.3f, depthT);
     float slopeToAbyss = smoothstep(0.3f, 1.0f, depthT);
     float oceanH = shelfH * (1.0f - shelfToSlope)
@@ -202,8 +167,8 @@ float terrain(float x, float y, float z, int chunkLevel) {
     float lowlandBase  = lowlandNoise * 0.06f + 0.005f;
     float coastProx    = 1.0f - smoothstep(-0.08f, 0.02f, elevInput);
     lowlandBase       += oceanNoise * 0.02f * coastProx;
-    float coldW = smoothstep(0.1f, -0.4f, temperature) * g_tempWeight;
-    float warmW = smoothstep(-0.1f, 0.4f, temperature) * g_tempWeight;
+    float coldW = smoothstep(0.1f, -0.4f, temperature) * g_terrain.tempWeight;
+    float warmW = smoothstep(-0.1f, 0.4f, temperature) * g_terrain.tempWeight;
     float lowlandH = lowlandBase * (1.0f - coldW * 0.40f) + warmW * 0.01f;
 
     // 4c. Plains: IQ smooth + mesa blend (ruggedness controls mesa amount)
@@ -246,7 +211,7 @@ float terrain(float x, float y, float z, int chunkLevel) {
 
     float mountainH;
     float sharpness = smoothstep(0.4f, 0.85f, mountainW);
-    float rangeAmplitude = g_mtAmplBase + localVar * g_mtAmplVar;
+    float rangeAmplitude = g_terrain.mtAmplBase + localVar * g_terrain.mtAmplVar;
 
     float piedmontEnv = smoothstep(0.0f, 0.60f, mountainW);
     float foothillRidge = ridgedP(wx * 3.5f + 400.0f, wy * 3.5f + 500.0f,
@@ -255,7 +220,7 @@ float terrain(float x, float y, float z, int chunkLevel) {
                                 wz * 2.0f + 650.0f, maxOct > 5 ? 5 : maxOct, 0.45f);
     float foothillZone = smoothstep(0.02f, 0.15f, mountainW)
                        * (1.0f - smoothstep(0.45f, 0.80f, mountainW));
-    float piedmont = piedmontEnv * g_piedmontMax
+    float piedmont = piedmontEnv * g_terrain.piedmontMax
                    + foothillZone * (foothillRidge * 0.07f + foothillFbm * 0.03f);
 
     if (maxOct >= 8) {
@@ -263,7 +228,7 @@ float terrain(float x, float y, float z, int chunkLevel) {
         FbmResult mBaseR  = fbmIQ(wx, wy, wz, maxOct, 0.48f);
         float mBaseOffset = 0.08f * sharpness;
         float mSmooth = mBaseR.value * 0.28f
-                      + mRidged.value * g_ridgeWeight * (0.3f + 0.7f * sharpness) * 0.65f
+                      + mRidged.value * g_terrain.ridgeWeight * (0.3f + 0.7f * sharpness) * 0.65f
                       + mBaseOffset;
 
         FbmResult mRuggedRidge = ridgedIQ(wx, wy, wz, maxOct, 0.58f);
@@ -276,7 +241,7 @@ float terrain(float x, float y, float z, int chunkLevel) {
     } else {
         float sharp = ridgedP(wx, wy, wz, maxOct, 0.60f) * 0.70f - 0.05f;
         float mBase = fbmP(wx, wy, wz, maxOct, 0.55f) * 0.35f;
-        mountainH = (mBase + sharp * g_ridgeWeight * (0.2f + 0.8f * sharpness) + 0.15f * sharpness) * rangeAmplitude + piedmont;
+        mountainH = (mBase + sharp * g_terrain.ridgeWeight * (0.2f + 0.8f * sharpness) + 0.15f * sharpness) * rangeAmplitude + piedmont;
     }
 
     // Mountain flank banding
@@ -344,8 +309,8 @@ float terrain(float x, float y, float z, int chunkLevel) {
                           * (1.0f + ruggedW * 0.4f);
     if (terraceStrength > 0.01f) {
         float pi2 = 6.2831853f;
-        float s1 = g_terraceBig;
-        float s2 = g_terraceSmall;
+        float s1 = g_terrain.terraceBig;
+        float s2 = g_terrain.terraceSmall;
         float terrace1 = height - sinf(height * s1 * pi2) / (s1 * pi2);
         float terrace2 = height - sinf(height * s2 * pi2) / (s2 * pi2);
         float delta1 = terrace1 - height;
@@ -370,10 +335,10 @@ float terrain(float x, float y, float z, int chunkLevel) {
     }
 
     // Stage 6d: sea-level compression (sqrt creates shallow shelf gradient)
-    if (height < g_seaLevel) {
-        float depth = g_seaLevel - height;
-        float compressed = sqrtf(depth) * g_seaSqrtMul;
-        height = g_seaLevel - compressed;
+    if (height < g_terrain.seaLevel) {
+        float depth = g_terrain.seaLevel - height;
+        float compressed = sqrtf(depth) * g_terrain.seaSqrtMul;
+        height = g_terrain.seaLevel - compressed;
     }
 
     return height;
@@ -457,8 +422,8 @@ Vec3 evalSurfacePos(Face face, float u, float v, int chunkLevel) {
     Vec3 p = faceToCube(face, u, v);
     float len = MATH_VEC3_NORM_2(p);
     Vec3 dir = {p.x / len, p.y / len, p.z / len};
-    float height = terrain(dir.x * g_noiseScale, dir.y * g_noiseScale, dir.z * g_noiseScale, chunkLevel);
-    float r = PLANET_RADIUS + height * g_maxHeight;
+    float height = terrain(dir.x * g_terrain.noiseScale, dir.y * g_terrain.noiseScale, dir.z * g_terrain.noiseScale, chunkLevel);
+    float r = PLANET_RADIUS + height * g_terrain.maxHeight;
     r += worldDetailHeight(dir.x * r, dir.y * r, dir.z * r, chunkLevel);
     return {dir.x * r, dir.y * r, dir.z * r};
 }
@@ -467,7 +432,7 @@ Vec3 evalSurfacePos(Face face, float u, float v, int chunkLevel) {
 // Computes signed distance from camera to terrain surface directly below.
 // Uses double-precision for the radial distance to maintain accuracy.
 double cameraAltitude() {
-    Vec3d camAbsD = transform_absoluteD(&camera);
+    Vec3d camAbsD = transform_absoluteD(&g_cam.camera);
     double cx = camAbsD.x - (double)planetCenter.x;
     double cy = camAbsD.y - (double)planetCenter.y;
     double cz = camAbsD.z - (double)planetCenter.z;
@@ -478,8 +443,8 @@ double cameraAltitude() {
     float dirY = (float)(cy / camR);
     float dirZ = (float)(cz / camR);
 
-    float h = terrain(dirX * g_noiseScale, dirY * g_noiseScale, dirZ * g_noiseScale, MAX_LEVEL);
-    double surfR = (double)PLANET_RADIUS + (double)h * (double)g_maxHeight;
+    float h = terrain(dirX * g_terrain.noiseScale, dirY * g_terrain.noiseScale, dirZ * g_terrain.noiseScale, MAX_LEVEL);
+    double surfR = (double)PLANET_RADIUS + (double)h * (double)g_terrain.maxHeight;
     surfR += (double)worldDetailHeight(dirX * (float)surfR, dirY * (float)surfR, dirZ * (float)surfR, MAX_LEVEL);
 
     return camR - surfR;

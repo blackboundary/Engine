@@ -41,22 +41,23 @@ struct SplitResult {
     Chunk* children[4];
 };
 
-// ── Threading globals ────────────────────────────────────────────────────────
-extern std::mutex g_requestMutex;
-extern std::deque<SplitRequest> g_requestQueue;
-extern std::mutex g_resultMutex;
-extern std::deque<SplitResult> g_resultQueue;
-extern std::atomic<bool> g_workerRunning;
-extern std::vector<std::thread> g_workerThreads;
-
 // Validity set: tracks parents with pending splits.
 // If parent is merged, it's removed — stale results are discarded.
+// Shared with pr_chunk.cpp for merge/cancel operations.
 extern std::unordered_set<Chunk*> g_validSplitParents;
 
-// ── Diagnostic counters ──────────────────────────────────────────────────────
-extern int g_pendingRequests;   // snapshot of request queue size
-extern int g_readyResults;      // snapshot of result queue size
-extern int g_uploadsThisFrame;  // meshes uploaded in last pollSplitResults call
+// ── Worker diagnostics ───────────────────────────────────────────────────────
+struct WorkerStats {
+    int pendingRequests;   // current request queue depth
+    int readyResults;      // current result queue depth
+    int uploadsThisFrame;  // meshes uploaded in last pollSplitResults call
+};
+
+// Returns a snapshot of current worker queue depths (thread-safe).
+WorkerStats workerGetStats();
+
+// Returns current request queue depth (thread-safe, for LOD budget).
+int workerRequestQueueSize();
 
 // ── Functions ────────────────────────────────────────────────────────────────
 void startMeshWorker();     // launch NUM_MESH_WORKERS threads

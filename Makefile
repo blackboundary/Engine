@@ -4,7 +4,7 @@
 
 # Compiler settings - Can be customized.
 CC = g++
-CXXFLAGS = -std=c++11 -Wall -I src/include -I src
+CXXFLAGS = -std=c++17 -Wall -I src/include -I src
 LDFLAGS = -L src/lib -lSDL3
 GLSLC = glslc
 

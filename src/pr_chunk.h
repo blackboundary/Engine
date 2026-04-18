@@ -60,9 +60,6 @@ extern const float MERGE_HYSTERESIS;       // merge threshold = split threshold 
 // ── Planet roots ─────────────────────────────────────────────────────────────
 extern std::vector<Chunk*> roots;   // 6 root chunks (one per cube face)
 
-// ── Runtime toggles ──────────────────────────────────────────────────────────
-extern bool g_enableHorizonOcclusion;  // F2: enable/disable planet horizon occlusion culling
-
 // ── Functions ────────────────────────────────────────────────────────────────
 // Sphere projection
 Vec3 cubeToSphere(Face face, float u, float v);
@@ -83,7 +80,6 @@ bool shouldMerge(Chunk* c, const FrameContext& ctx);
 void split(Chunk* c);                  // synchronous split + immediate upload
 void merge(Chunk* c);                  // collapse children, release GPU buffers
 void update(Chunk* c, const FrameContext& ctx);  // recursive LOD update
-void releaseGPUBuffers(Chunk* c);      // recursive GPU buffer release
 void freeChunkSubtree(Chunk* c);       // recursive free (cancels pending, deletes)
 
 // Planet lifecycle

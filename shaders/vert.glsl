@@ -1,24 +1,19 @@
 // ============================================================================
-// Vertex Shader — Passthrough + MVP transform
+// Vertex Shader — Camera-relative rendering with split UBO
 // ============================================================================
 //
 // INPUT
-//   inPos (location 0) — chunk-relative vertex position. Positions are stored
-//                        relative to the chunk's world center for precision.
-//                        The per-chunk MVP bakes in the camera-relative offset
-//                        (chunkCenter - cameraPos computed in double on CPU).
+//   inPos (location 0) — chunk-local vertex position (relative to chunk worldCenter).
 //
-// UNIFORM
-//   mvp (set = 1, binding = 0) — per-chunk Model-View-Projection matrix.
-//                                 Model = translate(chunkCenter - cameraPos),
-//                                 View = rotation-only (no camera translation),
-//                                 Projection = perspective.
-//   params (set = 1, binding = 0) — params.x = PLANET_RADIUS (unused now).
+// UNIFORMS
+//   set=1, binding=0 — FrameUBO: view-projection (rotation-only) + sunDir + baseColor.
+//                      Pushed once per frame.
+//   set=1, binding=1 — ChunkUBO: per-chunk world offset (chunkCenter - cameraPos).
+//                      Pushed per draw (16 bytes).
 //
-// OUTPUT
-//   fragNormal (location 0)   — surface normal for fragment lighting.
-//   fragRadialUp (location 4) — interpolated radial up vector for indirect light.
-//   gl_Position               — clip-space position.
+// The full MVP is reconstructed as:  VP * translate(offset) * pos
+// This avoids baking the translation into the VP matrix, allowing the VP
+// to be shared across all chunks in the same frame.
 // ============================================================================
 
 #version 450
@@ -28,10 +23,16 @@ layout(location = 1) in vec3 inNormal;
 layout(location = 2) in float inElevation;
 layout(location = 3) in vec3 inRadialUp;
 
-layout(set = 1, binding = 0) uniform UBO {
-    mat4 mvp;
-    vec4 params;
-    vec4 baseColor;
+// Per-frame uniform (pushed once)
+layout(set = 1, binding = 0) uniform FrameUBO {
+    mat4 viewProj;   // rotation-only view * projection (no camera translation)
+    vec4 params;     // [0]=unused, [1..3]=sunDir
+    vec4 baseColor;  // non-zero overrides terrain color
+};
+
+// Per-chunk uniform (pushed per draw, 16 bytes)
+layout(set = 1, binding = 1) uniform ChunkUBO {
+    vec4 chunkOffset; // xyz = gridOffset(chunkCenter, cameraPos), w = unused
 };
 
 layout(location = 0) out vec3 fragNormal;
@@ -47,5 +48,8 @@ void main()
     fragBaseColor = baseColor;
     fragElevation = inElevation;
     fragRadialUp  = inRadialUp;
-    gl_Position   = mvp * vec4(inPos, 1.0);
+
+    // Translate vertex by chunk offset, then apply rotation-only VP
+    vec3 worldPos = inPos + chunkOffset.xyz;
+    gl_Position   = viewProj * vec4(worldPos, 1.0);
 }

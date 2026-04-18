@@ -24,20 +24,15 @@
 // ══════════════════════════════════════════════════════════════════════════════
 #include "pr_chunk.h"
 #include "pr_worker.h"
+#include "pr_render.h"
 #include "pr_transform.h"
 #include "pr_noise.h"
+#include "pr_config.h"
 #include <SDL3/SDL.h>
 #include <cassert>
 #include <algorithm>
-#include <mutex>
 
-extern const int GRID;
-extern const int MAX_LEVEL;
-extern const float PLANET_RADIUS;
-extern const int MAX_SPLITS_PER_FRAME;
-extern float g_maxHeight;
 extern Vec3 planetCenter;
-extern SDL_GPUDevice* device;
 
 // ── LOD constants ─────────────────────────────────────────────────────────────
 const float SPLIT_SCREEN_FRACTION = 0.95f;     // base screen-fraction trigger
@@ -87,7 +82,7 @@ Vec3 chunkCenter(Chunk* c) {
 
 // Terrain displacement padding: extends AABB to cover max terrain height
 static float chunkBoundSlack() {
-    return g_maxHeight * 3.0f + 8.0f;  // 3× maxHeight covers displaced vertices + margin
+    return g_terrain.maxHeight * 3.0f + 8.0f;  // 3× maxHeight covers displaced vertices + margin
 }
 
 // 9-point sampled AABB: corners + edge midpoints + center, padded by slack
@@ -266,7 +261,7 @@ bool isChunkVisible(Chunk* c, const AABB& box, const FrameContext& ctx) {
     // Compute sphere bound once; shared by near-guard and horizon test.
     SphereBound bound = chunkSphereBound(c, &box);
     if (isCameraNearChunk(bound, &box, ctx.cullCamAbsF)) return true;  // near guard: always visible
-    if (g_enableHorizonOcclusion && isChunkOccludedByPlanetHorizon(bound, ctx)) return false;
+    if (g_cam.enableHorizonOcclusion && isChunkOccludedByPlanetHorizon(bound, ctx)) return false;
     return satFrustumAABB(ctx.cullViewMat, ctx.satXNear, ctx.satYNear, box);
 }
 
@@ -283,7 +278,7 @@ static float chunkScreenFraction(Chunk* c, const FrameContext& ctx) {
     float frac = (chunkRadius / dist) / g_tanHalfFov;
     float centerRadial = gridRadialDistance(c->gridCell, c->localCenter);
     float centerElev = centerRadial - PLANET_RADIUS;
-    float elevBias = 1.0f + 0.8f * smoothstep(0.0f, g_maxHeight, centerElev);
+    float elevBias = 1.0f + 0.8f * smoothstep(0.0f, g_terrain.maxHeight, centerElev);
     float nearBoost = 1.0f + LOD_NEAR_BOOST * smoothstep(LOD_NEAR_RADIUS, 0.0f, dist);
 
     // Altitude-LOD boost: when camera is high, increase detail for chunks below.
@@ -343,16 +338,7 @@ void split(Chunk* c) {
 
 static void releaseMeshBuffers(Chunk* c) {
     if (!c) return;
-    if (c->mesh.vbo) { SDL_ReleaseGPUBuffer(device, c->mesh.vbo); c->mesh.vbo = nullptr; }
-    if (c->mesh.ibo) { SDL_ReleaseGPUBuffer(device, c->mesh.ibo); c->mesh.ibo = nullptr; }
-}
-
-void releaseGPUBuffers(Chunk* c) {
-    if (!c) return;
-    if (c->mesh.vbo) { SDL_ReleaseGPUBuffer(device, c->mesh.vbo); c->mesh.vbo = nullptr; }
-    if (c->mesh.ibo) { SDL_ReleaseGPUBuffer(device, c->mesh.ibo); c->mesh.ibo = nullptr; }
-    if (!c->isLeaf)
-        for (int i = 0; i < 4; i++) releaseGPUBuffers(c->children[i]);
+    freeMeshSlot(c->mesh);
 }
 
 void freeChunkSubtree(Chunk* c) {
@@ -376,7 +362,6 @@ void merge(Chunk* c) {
         return;  // no children yet — just cancel the request
     }
     for (int i = 0; i < 4; i++) {
-        releaseGPUBuffers(c->children[i]);
         freeChunkSubtree(c->children[i]);
         c->children[i] = nullptr;
     }
@@ -443,8 +428,7 @@ void initPlanet() {
 // Adaptive LOD update: caps background splits based on queue depth
 void updatePlanet(const FrameContext& ctx) {
     {
-        int q;
-        { std::lock_guard<std::mutex> lock(g_requestMutex); q = static_cast<int>(g_requestQueue.size()); }
+        int q = workerRequestQueueSize();
         g_splitsCapThisFrame = std::max(4, MAX_SPLITS_PER_FRAME - q / 8);
     }
     g_splitsThisFrame = 0;

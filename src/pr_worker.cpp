@@ -14,23 +14,20 @@
 #include "pr_worker.h"
 #include "pr_chunk.h"
 #include "pr_mesh.h"
+#include "pr_render.h"
+#include "pr_config.h"
 #include <SDL3/SDL.h>
 #include <cassert>
 #include <cstdio>
 
-extern SDL_GPUDevice* device;
-extern const int NUM_MESH_WORKERS;
-
-std::mutex g_requestMutex;
-std::deque<SplitRequest> g_requestQueue;
-std::mutex g_resultMutex;
-std::deque<SplitResult> g_resultQueue;
-std::atomic<bool> g_workerRunning{false};
-std::vector<std::thread> g_workerThreads;
+static std::mutex g_requestMutex;
+static std::deque<SplitRequest> g_requestQueue;
+static std::mutex g_resultMutex;
+static std::deque<SplitResult> g_resultQueue;
+static std::atomic<bool> g_workerRunning{false};
+static std::vector<std::thread> g_workerThreads;
 std::unordered_set<Chunk*> g_validSplitParents;
-int g_pendingRequests = 0;
-int g_readyResults = 0;
-int g_uploadsThisFrame = 0;
+static int g_uploadsThisFrame = 0;
 
 // Worker thread: dequeue requests, generate CPU meshes, enqueue results.
 // No GPU access — all GPU uploads happen on the main thread.
@@ -117,7 +114,7 @@ void pollSplitResults() {
     }
     if (valid.empty()) return;
 
-    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device);
+    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(g_gpu.device);
     if (!cmd) { std::fprintf(stderr, "pollSplitResults: SDL_AcquireGPUCommandBuffer failed\n"); return; }
 
     SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(cmd);
@@ -134,8 +131,7 @@ void pollSplitResults() {
         }
         if (!allOk) {
             for (int i = 0; i < 4; i++) {
-                if (c->children[i]->mesh.vbo) { SDL_ReleaseGPUBuffer(device, c->children[i]->mesh.vbo); c->children[i]->mesh.vbo = nullptr; }
-                if (c->children[i]->mesh.ibo) { SDL_ReleaseGPUBuffer(device, c->children[i]->mesh.ibo); c->children[i]->mesh.ibo = nullptr; }
+                freeMeshSlot(c->children[i]->mesh);
                 delete c->children[i]; c->children[i] = nullptr;
             }
             c->pendingSplit = false;
@@ -148,5 +144,18 @@ void pollSplitResults() {
 
     SDL_EndGPUCopyPass(copyPass);
     SDL_SubmitGPUCommandBuffer(cmd);
-    for (auto* t : transfers) SDL_ReleaseGPUTransferBuffer(device, t);
+    for (auto* t : transfers) SDL_ReleaseGPUTransferBuffer(g_gpu.device, t);
+}
+
+WorkerStats workerGetStats() {
+    WorkerStats s;
+    { std::lock_guard<std::mutex> lock(g_requestMutex); s.pendingRequests = static_cast<int>(g_requestQueue.size()); }
+    { std::lock_guard<std::mutex> lock(g_resultMutex);  s.readyResults    = static_cast<int>(g_resultQueue.size()); }
+    s.uploadsThisFrame = g_uploadsThisFrame;
+    return s;
+}
+
+int workerRequestQueueSize() {
+    std::lock_guard<std::mutex> lock(g_requestMutex);
+    return static_cast<int>(g_requestQueue.size());
 }
