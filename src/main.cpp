@@ -137,6 +137,7 @@ int main(int, char**)
     double dt = 0;
 
     double titleAccum = 0.0;
+    double titleCpuAccum = 0.0;
     int    titleFrames = 0;
     double titleAvgMs = 0.0;
     char   titleBuf[256];
@@ -375,10 +376,9 @@ int main(int, char**)
         }
 
         // Title bar stats + frame breakdown
-        titleAccum += dt;
         titleFrames++;
         if (titleAccum >= 500.0) {
-            titleAvgMs = titleAccum / titleFrames;
+            titleAvgMs = titleCpuAccum / titleFrames;
 
             float total  = g_frameStats.timeUpdateMs + g_frameStats.timeDrawMs
                          + g_frameStats.timeSubmitMs + g_frameStats.timeUploadMs;
@@ -391,18 +391,31 @@ int main(int, char**)
             std::printf("  total:   %5.2f ms / %.1f ms budget\n",      total, budget);
             std::printf("=======================\n");
 
+            // LOD convergence state
+            int lodBacklog = wStats.pendingRequests + wStats.readyResults;
+            char lodStr[16];
+            if (lodBacklog > 0) {
+                std::snprintf(lodStr, sizeof(lodStr), "~%d", lodBacklog);
+            } else if (wStats.uploadsThisFrame > 0) {
+                std::snprintf(lodStr, sizeof(lodStr), "↑%d", wStats.uploadsThisFrame);
+            } else {
+                std::snprintf(lodStr, sizeof(lodStr), "✓");
+            }
+
             float util = meshPoolUtilization();
             const char* poolWarn = util > 0.95f ? "!CRIT" : util > 0.80f ? "!WARN" : "";
             std::snprintf(titleBuf, sizeof(titleBuf),
-                "Planet%s | %.1f ms | %d FPS | %d draws | %d tris | lvl %d/%d | alt %.1f | pool:%d%%%s",
+                "Planet%s | LOD %s | %.1f ms | %d FPS | %d draws | %d tris | lvl %d/%d | alt %.1f | pool:%d%%%s",
                 g_cam.debugCamera ? " [DEBUG]" : "",
+                lodStr,
                 titleAvgMs, static_cast<int>(1000.0 / titleAvgMs),
                 g_frameStats.drawCalls, g_frameStats.triCount, g_frameStats.maxLOD, MAX_LEVEL, ctx.cameraAltitude,
                 static_cast<int>(util * 100.0f + 0.5f), poolWarn);
             SDL_SetWindowTitle(window, titleBuf);
 
-            titleAccum = 0.0;
-            titleFrames = 0;
+            titleAccum    = 0.0;
+            titleCpuAccum = 0.0;
+            titleFrames   = 0;
         }
 
         // ── Benchmark tick ────────────────────────────────────────────────────
@@ -466,6 +479,9 @@ int main(int, char**)
         double frameElapsedMs = static_cast<double>((frameEndTime - frameStartTime) * 1000 / SDL_GetPerformanceFrequency());
         double sleepTimeMs = TARGET_FRAME_TIME - frameElapsedMs;
         if (sleepTimeMs > 0) SDL_Delay(static_cast<Uint32>(sleepTimeMs));
+
+        titleAccum    += dt;
+        titleCpuAccum += frameElapsedMs;
 
         // Deferred GPU upload (after sleep so GPU is idle)
         {
