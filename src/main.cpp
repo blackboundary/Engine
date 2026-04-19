@@ -439,9 +439,14 @@ int main(int, char**)
         if (titleAccum >= 500.0) {
             titleAvgMs = titleCpuAccum / titleFrames;
 
+            // 'wall' is measured from frameStartTime through end of submit, so
+            // it does NOT include pollSplitResults (which runs after the
+            // frame-cap sleep and lands in timeUploadMs).  'other' must
+            // therefore exclude timeUploadMs to avoid subtracting the previous
+            // frame's upload from this frame's wall and under-reporting the
+            // real untimed work.  Upload is printed separately below.
             float timed = g_frameStats.timeUpdateMs + g_frameStats.timeDrawMs
-                        + g_frameStats.timeSubmitMs + g_frameStats.timeUploadMs
-                        + g_frameStats.timeAcquireMs;
+                        + g_frameStats.timeAcquireMs + g_frameStats.timeSubmitMs;
             float other = g_frameStats.timeWallMs - timed;
             if (other < 0.0f) other = 0.0f;   // can be negative by a few µs due to timer granularity
             float budget = static_cast<float>(TARGET_FRAME_TIME);
