@@ -423,8 +423,12 @@ static void sortChildrenByDistance(Chunk* children[4], int order[4], const Frame
 
 // ── Recursive LOD update ─────────────────────────────────────────────────────
 void update(Chunk* c, const FrameContext& ctx) {
-    AABB box = chunkAABB(c);
-    bool visible = isChunkVisible(c, box, ctx);
+    // Populate the per-chunk visibility cache so drawChunk() can skip the
+    // SAT + AABB recomputation later in the frame.
+    c->cachedAABB    = chunkAABB(c);
+    c->cachedVisible = isChunkVisible(c, c->cachedAABB, ctx);
+    c->cacheValid    = true;
+    const bool visible = c->cachedVisible;
 
     if (shouldSplit(c, ctx) && visible) {
         if (c->isLeaf && !c->pendingSplit) {
