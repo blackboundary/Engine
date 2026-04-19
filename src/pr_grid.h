@@ -15,8 +15,9 @@
 // Dependencies: pr_math.h, <cstdint>
 // ══════════════════════════════════════════════════════════════════════════════
 #pragma once
-
+    
 #include "pr_math.h"
+#include "pr_config.h"
 #include <cstdint>
 
 // ── GridCell type & operators ────────────────────────────────────────────────
@@ -34,7 +35,7 @@ inline bool operator==(const GridCell& a, const GridCell& b) { return a.x == b.x
 inline bool operator!=(const GridCell& a, const GridCell& b) { return !(a == b); }
 
 // ── Grid configuration ──────────────────────────────────────────────────────
-const float CELL_EDGE_LENGTH = 10000.0f;                       // metres per cell
+const float CELL_EDGE_LENGTH = 10000.f;                       // metres per cell
 const float MAX_DIST_FROM_ORIGIN = CELL_EDGE_LENGTH * 0.5f;    // recenter threshold
 
 // ── Coordinate conversions ───────────────────────────────────────────────────

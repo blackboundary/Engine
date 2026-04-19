@@ -63,11 +63,13 @@ PlayerState g_player = {
 };
 
 // ── Camera state ─────────────────────────────────────────────────────────────
+// Cell/pos are computed at startup by initCamera() from PLANET_RADIUS so the
+// spawn tracks the surface regardless of planet size.  Orientation (fwd/right/up)
+// stays hand-tuned here — it's radius-independent.
 CameraState g_cam = {
-    // camera (initial position near planet surface)
     {
-        {13, 26, 52},
-        {-1981.453125f, 4557.0f, 2928.656250f},
+        {0, 0, 0},    // cell (filled in by initCamera)
+        {0, 0, 0},    // pos  (filled in by initCamera)
         {0.885383f, 0.009654f, -0.464762f},
         {0.261225f, -0.837331f, 0.480248f},
         {0.384523f, 0.546611f, 0.743881f}
@@ -77,6 +79,20 @@ CameraState g_cam = {
     true,    // enableHorizonOcclusion
     100.0f   // speed
 };
+
+// ── Initial spawn geometry ──────────────────────────────────────────────────
+// Unit direction from planet centre to the spawn point, plus a signed radial
+// offset from the nominal planet radius.  These values reproduce the original
+// hand-tuned (cell, pos) at PLANET_RADIUS = 600 000 while remaining correct
+// for any PLANET_RADIUS: spawn_abs = SPAWN_DIRECTION * (PLANET_RADIUS + offset).
+static const Vec3d  SPAWN_DIRECTION     = {0.2134135923, 0.4410303125, 0.8717493344};
+static const double SPAWN_RADIAL_OFFSET = -138.73760642;  // metres relative to PLANET_RADIUS
+
+static void initCamera() {
+    double r = (double)PLANET_RADIUS + SPAWN_RADIAL_OFFSET;
+    Vec3d abs = { SPAWN_DIRECTION.x * r, SPAWN_DIRECTION.y * r, SPAWN_DIRECTION.z * r };
+    gridFromAbsoluteD(abs, g_cam.camera.cell, g_cam.camera.pos);
+}
 
 int main(int, char**)
 {
@@ -119,6 +135,7 @@ int main(int, char**)
 
     initPlanet();
     initPlayer();
+    initCamera();
     startMeshWorker();
 
     transform_recenter(&g_cam.camera);

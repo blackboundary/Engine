@@ -19,6 +19,7 @@
 // ══════════════════════════════════════════════════════════════════════════════
 #pragma once
 
+#include "pr_config.h"
 #include "pr_math.h"
 
 // ── Cube faces (for cube-mapped quadtree) ────────────────────────────────────
@@ -42,7 +43,7 @@ struct BiomeWeights {
 struct TerrainConfig {
     // Noise shape
     float noiseScale    = 2.5f;
-    float maxHeight     = 8000.0f;
+    float maxHeight     = PLANET_RADIUS / 75.0f;
     int   noiseOctaves  = 14;
     float warpStrength  = 0.4f;
     float ridgeWeight   = 0.6f;
