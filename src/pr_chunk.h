@@ -26,6 +26,10 @@
 #include <vector>
 #include <cstdint>
 
+// ── Bounding volume types ────────────────────────────────────────────────────
+struct AABB { Vec3 mn; Vec3 mx; };
+struct SphereBound { Vec3 center; float radius; };
+
 // ── Chunk struct ─────────────────────────────────────────────────────────────
 struct Chunk {
     float u0, v0, u1, v1;          // parametric bounds on cube face
@@ -38,6 +42,16 @@ struct Chunk {
     GridCell gridCell{};            // floating-origin cell
     Vec3 localCenter{};             // cell-local offset
     Mesh mesh;                      // GPU-uploaded mesh data
+
+    // Visibility cache — populated by update() each frame and consumed by
+    // drawChunk().  Avoids recomputing chunkAABB + 26-axis SAT twice per frame.
+    // cacheValid is false until update() first touches this chunk; drawChunk()
+    // falls back to computing on demand for chunks whose update() didn't run
+    // (e.g. invisible subtrees are skipped by the recursion).
+    AABB cachedAABB{};
+    bool cachedVisible = false;
+    bool cacheValid    = false;
+
     Chunk() = default;
     Chunk(float inU0, float inV0, float inU1, float inV1, int inLevel, Face inFace)
         : u0(inU0), v0(inV0), u1(inU1), v1(inV1), level(inLevel), face(inFace),
@@ -45,10 +59,6 @@ struct Chunk {
         children[0] = children[1] = children[2] = children[3] = nullptr;
     }
 };
-
-// ── Bounding volume types ────────────────────────────────────────────────────
-struct AABB { Vec3 mn; Vec3 mx; };
-struct SphereBound { Vec3 center; float radius; };
 
 // ── LOD constants ────────────────────────────────────────────────────────────
 extern const float SPLIT_SCREEN_FRACTION;  // base screen-fraction threshold for splitting
