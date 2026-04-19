@@ -114,6 +114,27 @@ int main(int, char**)
         SDL_DestroyGPUDevice(g_gpu.device); SDL_DestroyWindow(window); SDL_Quit(); return 1;
     }
 
+    // Latency tuning.  Default SDL3 GPU state is VSYNC + 2 frames-in-flight,
+    // which puts a ~2-VBlank floor under input-to-display latency (~33 ms at
+    // 60 Hz) and lets CPU->GPU backpressure accumulate inside
+    // SDL_SubmitGPUCommandBuffer.  Prefer MAILBOX (present-latest, no tear)
+    // when the driver supports it; fall back to VSYNC (always supported) so
+    // this is safe on any platform.  Also cap the pipeline to 1 frame in
+    // flight so a single F1 press is visible on the very next presented
+    // image instead of queued behind an older frame.
+    if (SDL_WindowSupportsGPUPresentMode(g_gpu.device, window, SDL_GPU_PRESENTMODE_MAILBOX)) {
+        if (!SDL_SetGPUSwapchainParameters(g_gpu.device, window,
+                                           SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
+                                           SDL_GPU_PRESENTMODE_MAILBOX)) {
+            std::fprintf(stderr, "SDL_SetGPUSwapchainParameters(MAILBOX) failed: %s — staying on VSYNC\n",
+                         SDL_GetError());
+        }
+    }
+    if (!SDL_SetGPUAllowedFramesInFlight(g_gpu.device, 1)) {
+        std::fprintf(stderr, "SDL_SetGPUAllowedFramesInFlight(1) failed: %s — using default (2)\n",
+                     SDL_GetError());
+    }
+
     SDL_GPUTextureFormat swapFormat = SDL_GetGPUSwapchainTextureFormat(g_gpu.device, window);
     if (!createPipelines(swapFormat))
         std::fprintf(stderr, "Pipeline creation failed. Rendering disabled until shaders are provided.\n");
