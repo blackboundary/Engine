@@ -117,11 +117,11 @@ void drawChunk(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, float aspect,
     // back to computing on the spot only if the cache is not yet valid
     // (first frame after construction, before update() has touched this chunk).
     bool visible;
-    if (c->cacheValid) {
+    if (c->visibilityCached) {
         visible = c->cachedVisible;
     } else {
-        AABB box = chunkAABB(c);
-        visible = isChunkVisible(c, box, ctx);
+        if (!c->aabbCached) { c->cachedAABB = chunkAABB(c); c->aabbCached = true; }
+        visible = isChunkVisible(c, c->cachedAABB, ctx);
     }
     if (!visible) { g_frameStats.cullCount++; return; }
     if (!c->isLeaf) {
