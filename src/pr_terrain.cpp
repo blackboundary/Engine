@@ -30,12 +30,14 @@ TerrainConfig g_terrain;
 // ── Constants ────────────────────────────────────────────────────────────────
 extern Vec3 planetCenter;
 
+static const float TWO_PI = 2.0f * MATH_PI;
+
 // Max slope on walkable terrain = tan(35°) ≈ 0.700
 static const float TERRAIN_WALKABLE_SLOPE_TAN = 0.700f;
 
 // Maximum amplitude that keeps slope ≤ walkable for a given wavelength
 static inline float walkableAmplitude(float lambda_world) {
-    return TERRAIN_WALKABLE_SLOPE_TAN * lambda_world / (2.0f * MATH_PI);
+    return TERRAIN_WALKABLE_SLOPE_TAN * lambda_world / TWO_PI;
 }
 
 // ── Face-to-cube mapping ─────────────────────────────────────────────────────
@@ -107,7 +109,8 @@ static BiomeWeights evalBiomeWeights(const LargeScaleSignals& ls, float x, float
 // Two-level cascaded warp: first level offsets, second level adds smaller
 // perturbation to the already-warped coords.  warpMod provides spatially-
 // varying strength to avoid uniform distortion.
-static Vec3 evalDomainWarp(float x, float y, float z, float warpStrength) {    float warpMod = 0.5f + 0.7f * perlin3d(x * 0.55f + 200.0f, y * 0.55f + 200.0f, z * 0.55f + 200.0f);
+static Vec3 evalDomainWarp(float x, float y, float z, float warpStrength) {
+    float warpMod = 0.5f + 0.7f * perlin3d(x * 0.55f + 200.0f, y * 0.55f + 200.0f, z * 0.55f + 200.0f);
     float warpStr = warpStrength * warpMod;
 
     float w1x = warpStr * perlin3d(x + 5.2f, y + 1.3f, z + 9.7f);
@@ -263,9 +266,8 @@ float terrain(float x, float y, float z, int chunkLevel) {
     {
         float bandNoise = perlin3d(wx * 1.8f + 700.0f, wy * 1.8f + 800.0f, wz * 1.8f + 900.0f);
         float bandInput = mountainW + bandNoise * 0.12f;
-        float pi2 = 6.2831853f;
-        float band1 = sinf(bandInput * 3.0f * pi2) / (3.0f * pi2);
-        float band2 = sinf(bandInput * 6.5f * pi2) / (6.5f * pi2);
+        float band1 = sinf(bandInput * 3.0f * TWO_PI) / (3.0f * TWO_PI);
+        float band2 = sinf(bandInput * 6.5f * TWO_PI) / (6.5f * TWO_PI);
         float bandStrength = smoothstep(0.05f, 0.30f, mountainW)
                            * (1.0f - smoothstep(0.85f, 1.0f, mountainW));
         mountainH += (band1 * 0.55f + band2 * 0.45f) * 5.0f * bandStrength;
@@ -308,11 +310,10 @@ float terrain(float x, float y, float z, int chunkLevel) {
                           + mountainW * 0.35f + mtFlank * 0.30f + plainW * 0.08f)
                           * (1.0f + ruggedW * 0.4f);
     if (terraceStrength > 0.01f) {
-        float pi2 = 6.2831853f;
         float s1 = g_terrain.terraceBig;
         float s2 = g_terrain.terraceSmall;
-        float terrace1 = height - sinf(height * s1 * pi2) / (s1 * pi2);
-        float terrace2 = height - sinf(height * s2 * pi2) / (s2 * pi2);
+        float terrace1 = height - sinf(height * s1 * TWO_PI) / (s1 * TWO_PI);
+        float terrace2 = height - sinf(height * s2 * TWO_PI) / (s2 * TWO_PI);
         float delta1 = terrace1 - height;
         float delta2 = terrace2 - height;
         float terraced = height + (delta1 * 0.6f + delta2 * 0.4f) * 6.0f;
@@ -347,7 +348,7 @@ float terrain(float x, float y, float z, int chunkLevel) {
 // ── World-space detail noise (LOD-gated layers) ─────────────────────────────
 // Each layer activates at a specific LOD threshold (12–19).
 // Domain-warped for variety.  Uses perlin3d_large/simplex3d_large (period-free)
-// because inputs are in world-space (up to R=600K).
+// because inputs are in world-space (planet-scale, R ≈ 1 M).
 // Amplitudes are chosen to stay within walkable slope bounds.
 float worldDetailHeight(float wx, float wy, float wz, int chunkLevel) {
     if (chunkLevel < 12) return 0.0f;
