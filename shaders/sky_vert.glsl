@@ -9,9 +9,9 @@
 // UNIFORMS
 //   set=1, binding=0 — SkyVertUBO: camera basis pre-scaled by the tangents of
 //                      the half-FOV.  Ray reconstruction is:
-//                        dir = camFwd + camRightTan * ndc.x - camUpTan * ndc.y
-//                      Y is negated to match the terrain pipeline's clip-space
-//                      convention (Vulkan framebuffer origin = top-left).
+//                        dir = camFwd + camRightTan * ndc.x + camUpTan * ndc.y
+//                      SDL3 GPU uses lower-left NDC origin (ndc.y = +1 is the
+//                      top of the screen), so +ndc.y → +up in world space.
 //
 // Depth: gl_Position.z = 0 → reversed-Z "far plane".  Combined with the sky
 // pipeline's depth compare GREATER_OR_EQUAL and depth-write OFF, this draws
@@ -43,5 +43,5 @@ void main()
     // World-space view ray (not normalised here — fragment shader normalises
     // after interpolation to avoid the usual "normalised lerp is not lerp
     // of normalised" artefact at the screen edges).
-    vRayDir = camFwd.xyz + camRightTan.xyz * ndc.x - camUpTan.xyz * ndc.y;
+    vRayDir = camFwd.xyz + camRightTan.xyz * ndc.x + camUpTan.xyz * ndc.y;
 }
