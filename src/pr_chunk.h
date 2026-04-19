@@ -43,14 +43,20 @@ struct Chunk {
     Vec3 localCenter{};             // cell-local offset
     Mesh mesh;                      // GPU-uploaded mesh data
 
-    // Visibility cache — populated by update() each frame and consumed by
-    // drawChunk().  Avoids recomputing chunkAABB + 26-axis SAT twice per frame.
-    // cacheValid is false until update() first touches this chunk; drawChunk()
-    // falls back to computing on demand for chunks whose update() didn't run
-    // (e.g. invisible subtrees are skipped by the recursion).
+    // AABB cache — chunkAABB() is a pure function of immutable chunk fields
+    // (face, u0/u1/v0/v1) and runtime-constant globals, so we compute it
+    // exactly once per chunk and reuse forever.  aabbCached guards the
+    // first-use initialisation.
     AABB cachedAABB{};
-    bool cachedVisible = false;
-    bool cacheValid    = false;
+    bool aabbCached    = false;
+
+    // Per-frame visibility cache — populated by update() and consumed by
+    // drawChunk().  Avoids recomputing the 26-axis SAT twice per frame.
+    // visibilityCached is false until update() first touches this chunk;
+    // drawChunk() falls back to computing on demand for chunks whose update()
+    // didn't run (e.g. invisible subtrees are skipped by the recursion).
+    bool cachedVisible    = false;
+    bool visibilityCached = false;
 
     Chunk() = default;
     Chunk(float inU0, float inV0, float inU1, float inV1, int inLevel, Face inFace)
