@@ -159,6 +159,14 @@ int main(int, char**)
     double titleAvgMs = 0.0;
     char   titleBuf[256];
 
+    // Per-window peaks — reset every time we print the breakdown.  Captures the
+    // worst single-frame stall in each window so outliers don't hide in averages.
+    float peakWallMs    = 0.0f;
+    float peakAcquireMs = 0.0f;
+    float peakUpdateMs  = 0.0f;
+    float peakSubmitMs  = 0.0f;
+    float peakUploadMs  = 0.0f;
+
     // ── Benchmark state ───────────────────────────────────────────────────────
     enum class BenchState { Idle, Waiting, Sampling, Done };
     BenchState benchState = BenchState::Idle;
@@ -352,12 +360,19 @@ int main(int, char**)
         }
 
         // Render
-        SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(g_gpu.device);
-        if (!cmd) { std::fprintf(stderr, "SDL_AcquireGPUCommandBuffer failed: %s\n", SDL_GetError()); break; }
-
+        // Both acquires are timed together as "acquire" so GPU backpressure is
+        // visible in the breakdown: SDL_AcquireGPUSwapchainTexture blocks when
+        // the GPU hasn't finished enough in-flight frames to release a back
+        // buffer.  Historically hidden inside "submit" or "other" time.
+        SDL_GPUCommandBuffer* cmd = nullptr;
         SDL_GPUTexture* swap = nullptr;
-        if (!SDL_AcquireGPUSwapchainTexture(cmd, window, &swap, nullptr, nullptr))
-        { std::fprintf(stderr, "SDL_AcquireGPUSwapchainTexture failed: %s\n", SDL_GetError()); SDL_CancelGPUCommandBuffer(cmd); break; }
+        {
+            ScopedTimer _t(&g_frameStats.timeAcquireMs);
+            cmd = SDL_AcquireGPUCommandBuffer(g_gpu.device);
+            if (!cmd) { std::fprintf(stderr, "SDL_AcquireGPUCommandBuffer failed: %s\n", SDL_GetError()); break; }
+            if (!SDL_AcquireGPUSwapchainTexture(cmd, window, &swap, nullptr, nullptr))
+            { std::fprintf(stderr, "SDL_AcquireGPUSwapchainTexture failed: %s\n", SDL_GetError()); SDL_CancelGPUCommandBuffer(cmd); break; }
+        }
         if (!swap) { SDL_SubmitGPUCommandBuffer(cmd); continue; }
 
         SDL_GPUColorTargetInfo colorTarget{};
@@ -402,21 +417,48 @@ int main(int, char**)
             { std::fprintf(stderr, "SDL_SubmitGPUCommandBuffer failed: %s\n", SDL_GetError()); break; }
         }
 
+        // Wall-clock CPU time for this frame's work (before intentional
+        // SDL_Delay + post-submit pollSplitResults).  Used to spot stalls
+        // that are hidden when the sum of individual timers looks small.
+        {
+            uint64_t submitEndTime = SDL_GetPerformanceCounter();
+            g_frameStats.timeWallMs = static_cast<float>(
+                (submitEndTime - frameStartTime) * 1000.0 / SDL_GetPerformanceFrequency());
+        }
+
+        // Track per-window peaks so rare single-frame stalls don't get
+        // averaged out of the breakdown printout.
+        if (g_frameStats.timeWallMs    > peakWallMs)    peakWallMs    = g_frameStats.timeWallMs;
+        if (g_frameStats.timeAcquireMs > peakAcquireMs) peakAcquireMs = g_frameStats.timeAcquireMs;
+        if (g_frameStats.timeUpdateMs  > peakUpdateMs)  peakUpdateMs  = g_frameStats.timeUpdateMs;
+        if (g_frameStats.timeSubmitMs  > peakSubmitMs)  peakSubmitMs  = g_frameStats.timeSubmitMs;
+        if (g_frameStats.timeUploadMs  > peakUploadMs)  peakUploadMs  = g_frameStats.timeUploadMs;
+
         // Title bar stats + frame breakdown
         titleFrames++;
         if (titleAccum >= 500.0) {
             titleAvgMs = titleCpuAccum / titleFrames;
 
-            float total  = g_frameStats.timeUpdateMs + g_frameStats.timeDrawMs
-                         + g_frameStats.timeSubmitMs + g_frameStats.timeUploadMs;
+            float timed = g_frameStats.timeUpdateMs + g_frameStats.timeDrawMs
+                        + g_frameStats.timeSubmitMs + g_frameStats.timeUploadMs
+                        + g_frameStats.timeAcquireMs;
+            float other = g_frameStats.timeWallMs - timed;
+            if (other < 0.0f) other = 0.0f;   // can be negative by a few µs due to timer granularity
             float budget = static_cast<float>(TARGET_FRAME_TIME);
             std::printf("=== Frame Breakdown ===\n");
-            std::printf("  update:  %5.2f ms  (LOD tree traversal)\n", g_frameStats.timeUpdateMs);
-            std::printf("  draw:    %5.2f ms  (command recording)\n",  g_frameStats.timeDrawMs);
-            std::printf("  submit:  %5.2f ms  (GPU submit)\n",         g_frameStats.timeSubmitMs);
-            std::printf("  upload:  %5.2f ms  (mesh uploads)\n",       g_frameStats.timeUploadMs);
-            std::printf("  total:   %5.2f ms / %.1f ms budget\n",      total, budget);
+            std::printf("  update:  %5.2f ms  (LOD tree traversal)\n",          g_frameStats.timeUpdateMs);
+            std::printf("  draw:    %5.2f ms  (command recording)\n",           g_frameStats.timeDrawMs);
+            std::printf("  acquire: %5.2f ms  (SDL_AcquireGPU* — GPU backpressure)\n", g_frameStats.timeAcquireMs);
+            std::printf("  submit:  %5.2f ms  (GPU submit)\n",                  g_frameStats.timeSubmitMs);
+            std::printf("  upload:  %5.2f ms  (mesh uploads)\n",                g_frameStats.timeUploadMs);
+            std::printf("  other:   %5.2f ms  (input/player/camera/etc — untimed)\n", other);
+            std::printf("  wall:    %5.2f ms / %.1f ms budget  (full CPU frame, pre-sleep)\n",
+                        g_frameStats.timeWallMs, budget);
+            std::printf("  peak wall %5.2f ms  acq %5.2f ms  upd %5.2f ms  sub %5.2f ms  upl %5.2f ms\n",
+                        peakWallMs, peakAcquireMs, peakUpdateMs, peakSubmitMs, peakUploadMs);
             std::printf("=======================\n");
+
+            peakWallMs = peakAcquireMs = peakUpdateMs = peakSubmitMs = peakUploadMs = 0.0f;
 
             // LOD convergence state
             int lodBacklog = wStats.pendingRequests + wStats.readyResults;

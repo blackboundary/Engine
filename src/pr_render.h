@@ -67,10 +67,12 @@ struct FrameStats {
     int   triCount     = 0;
     int   cullCount    = 0;
     int   maxLOD       = 0;
-    float timeUpdateMs = 0.0f;
-    float timeDrawMs   = 0.0f;
-    float timeSubmitMs = 0.0f;
-    float timeUploadMs = 0.0f;
+    float timeUpdateMs  = 0.0f;
+    float timeDrawMs    = 0.0f;
+    float timeSubmitMs  = 0.0f;
+    float timeUploadMs  = 0.0f;
+    float timeAcquireMs = 0.0f;   // SDL_AcquireGPU* wait (GPU backpressure)
+    float timeWallMs    = 0.0f;   // full CPU wall-clock time for the frame
 
     // Resets per-frame counters only. Timer fields (timeUpdateMs etc.) are NOT
     // reset — they persist as previous-frame measurements used by the LOD budget.
