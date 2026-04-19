@@ -257,7 +257,9 @@ SDL_GPUShader* loadShader(const char* path, SDL_GPUShaderStage stage, Uint32 num
 // Vertex shader now uses 2 uniform buffer slots (FrameUBO + ChunkUBO).
 bool createPipelines(SDL_GPUTextureFormat format) {
     SDL_GPUShader* vs = loadShader("shaders/vert.spv", SDL_GPU_SHADERSTAGE_VERTEX, 2);
-    SDL_GPUShader* fs = loadShader("shaders/frag.spv", SDL_GPU_SHADERSTAGE_FRAGMENT);
+    // Terrain fragment shader now samples the shared AtmosUBO (set=3 binding=0)
+    // for the aerial-perspective integration.
+    SDL_GPUShader* fs = loadShader("shaders/frag.spv", SDL_GPU_SHADERSTAGE_FRAGMENT, 1);
     if (!vs || !fs) {
         if (vs) SDL_ReleaseGPUShader(g_gpu.device, vs);
         if (fs) SDL_ReleaseGPUShader(g_gpu.device, fs);
@@ -307,7 +309,113 @@ bool createPipelines(SDL_GPUTextureFormat format) {
         return false;
     }
     g_gpu.pipeline = g_gpu.fillPipeline;
+
+    // ── Sky (atmosphere) pipeline ────────────────────────────────────────────
+    // Full-screen triangle, no vertex buffers.  Depth compare GREATER_OR_EQUAL
+    // with depth-write OFF so the sky fills only pixels where no terrain was
+    // drawn (cleared depth = 0 in the reversed-Z convention; the sky vertex
+    // shader emits gl_Position.z = 0 which only passes against an untouched
+    // depth buffer).  One vertex-shader uniform slot (SkyVertUBO) and one
+    // fragment-shader uniform slot (AtmosUBO).
+    {
+        SDL_GPUShader* svs = loadShader("shaders/sky_vert.spv", SDL_GPU_SHADERSTAGE_VERTEX, 1);
+        SDL_GPUShader* sfs = loadShader("shaders/sky_frag.spv", SDL_GPU_SHADERSTAGE_FRAGMENT, 1);
+        if (!svs || !sfs) {
+            if (svs) SDL_ReleaseGPUShader(g_gpu.device, svs);
+            if (sfs) SDL_ReleaseGPUShader(g_gpu.device, sfs);
+            std::fprintf(stderr, "Sky pipeline shader load failed — atmosphere disabled\n");
+            g_gpu.skyPipeline = nullptr;
+            return true;  // terrain pipelines are fine; skip atmosphere
+        }
+
+        SDL_GPUGraphicsPipelineCreateInfo skyInfo{};
+        skyInfo.vertex_shader   = svs;
+        skyInfo.fragment_shader = sfs;
+        // No vertex attributes — the sky_vert shader builds positions from gl_VertexIndex.
+        skyInfo.vertex_input_state.num_vertex_buffers    = 0;
+        skyInfo.vertex_input_state.num_vertex_attributes = 0;
+        skyInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+        skyInfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+        skyInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+        skyInfo.depth_stencil_state.enable_depth_test  = true;
+        skyInfo.depth_stencil_state.enable_depth_write = false;
+        skyInfo.depth_stencil_state.compare_op         = SDL_GPU_COMPAREOP_GREATER_OR_EQUAL;
+        skyInfo.target_info.color_target_descriptions  = &colorTargetDesc;
+        skyInfo.target_info.num_color_targets          = 1;
+        skyInfo.target_info.depth_stencil_format       = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+        skyInfo.target_info.has_depth_stencil_target   = true;
+
+        g_gpu.skyPipeline = SDL_CreateGPUGraphicsPipeline(g_gpu.device, &skyInfo);
+        SDL_ReleaseGPUShader(g_gpu.device, svs);
+        SDL_ReleaseGPUShader(g_gpu.device, sfs);
+        if (!g_gpu.skyPipeline) {
+            std::fprintf(stderr, "Sky pipeline creation failed: %s\n", SDL_GetError());
+        }
+    }
+
     return true;
+}
+
+// ── Atmosphere UBO push (fragment, set=3 binding=0) ──────────────────────────
+// Builds and pushes the per-frame atmosphere parameters.  Camera position is
+// rebuilt each frame from the floating-origin transform via gridOffset() so
+// the planet centre at cell=(0,0,0) stays precise regardless of camera cell.
+void pushAtmosphereUBO(SDL_GPUCommandBuffer* cmd, const FrameContext& ctx) {
+    Vec3 camFromPlanet = gridOffset(ctx.renderCam.cell, ctx.renderCam.pos,
+                                    GRID_CELL_ZERO, {0, 0, 0});
+
+    AtmosUBO a{};
+    a.camPlanet[0]    = camFromPlanet.x;
+    a.camPlanet[1]    = camFromPlanet.y;
+    a.camPlanet[2]    = camFromPlanet.z;
+    a.camPlanet[3]    = 0.0f;
+    a.sunDir[0]       = ctx.sunDir.x;
+    a.sunDir[1]       = ctx.sunDir.y;
+    a.sunDir[2]       = ctx.sunDir.z;
+    a.sunDir[3]       = SUN_INTENSITY;
+    a.planetParams[0] = PLANET_RADIUS;
+    a.planetParams[1] = PLANET_RADIUS + ATMOSPHERE_THICKNESS;
+    a.planetParams[2] = RAYLEIGH_SCALE_HEIGHT;
+    a.planetParams[3] = MIE_SCALE_HEIGHT;
+    a.rayleighBeta[0] = RAYLEIGH_BETA_R;
+    a.rayleighBeta[1] = RAYLEIGH_BETA_G;
+    a.rayleighBeta[2] = RAYLEIGH_BETA_B;
+    a.rayleighBeta[3] = MIE_BETA;
+    a.mieParams[0]    = MIE_G;
+    a.mieParams[1]    = 1.0f;  // exposure
+    a.mieParams[2]    = static_cast<float>(ATMOSPHERE_VIEW_SAMPLES);
+    a.mieParams[3]    = static_cast<float>(ATMOSPHERE_LIGHT_SAMPLES);
+    SDL_PushGPUFragmentUniformData(cmd, 0, &a, sizeof(a));
+}
+
+// ── Sky draw ─────────────────────────────────────────────────────────────────
+void drawSky(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, float aspect, const FrameContext& ctx) {
+    if (!g_gpu.skyPipeline) return;
+
+    SDL_BindGPUGraphicsPipeline(pass, g_gpu.skyPipeline);
+
+    // Camera basis pre-scaled by the half-FOV tangents so the sky vertex
+    // shader can reconstruct world-space ray directions with a single madd.
+    const float fov         = 45.0f * MATH_PI / 180.0f;
+    const float tanHalfFov  = tanf(fov * 0.5f);
+    const float tanFovX     = aspect * tanHalfFov;
+    const float tanFovY     = tanHalfFov;
+
+    SkyVertUBO sv{};
+    sv.camRightTan[0] = ctx.renderCam.right.x * tanFovX;
+    sv.camRightTan[1] = ctx.renderCam.right.y * tanFovX;
+    sv.camRightTan[2] = ctx.renderCam.right.z * tanFovX;
+    sv.camUpTan[0]    = ctx.renderCam.up.x    * tanFovY;
+    sv.camUpTan[1]    = ctx.renderCam.up.y    * tanFovY;
+    sv.camUpTan[2]    = ctx.renderCam.up.z    * tanFovY;
+    sv.camFwd[0]      = ctx.renderCam.fwd.x;
+    sv.camFwd[1]      = ctx.renderCam.fwd.y;
+    sv.camFwd[2]      = ctx.renderCam.fwd.z;
+    SDL_PushGPUVertexUniformData(cmd, 0, &sv, sizeof(sv));
+
+    // The fragment AtmosUBO is pushed once per frame by pushAtmosphereUBO
+    // before drawPlanet; it remains bound for subsequent draws in this pass.
+    SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
 }
 
 void updateDepthTextureUponWindowResize(SDL_GPUTexture** dt, SDL_GPUDevice* dev, bool changed) {
