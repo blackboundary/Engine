@@ -37,15 +37,18 @@ extern Vec3 planetCenter;
 // ── LOD constants ─────────────────────────────────────────────────────────────
 const float SPLIT_SCREEN_FRACTION = 0.95f;     // base screen-fraction trigger
 const float LOD_FINE_BIAS         = 0.8f;      // threshold += this × level/MAX_LEVEL
-const float LOD_NEAR_RADIUS       = 300.0f;   // distance for near-boost activation
+const float LOD_NEAR_RADIUS       = 300.0f;    // distance for near-boost activation
 const float LOD_NEAR_BOOST        = 3.0f;      // max multiplier when very close
 const float MERGE_HYSTERESIS      = 1.5f;      // merge = split / MERGE_HYSTERESIS
+const float LOD_ELEV_BIAS         = 0.8f;      // max bonus fraction for elevated chunks
 
 // Altitude-LOD boost: allows max LOD at higher altitudes for chunks below camera.
 // Applies only when the chunk is roughly below the camera (dot product check).
-static const float ALT_LOD_MAX_BOOST = 6.0f;    // max multiplier at full effect
+static const float ALT_LOD_MAX_BOOST = 6.0f;     // max multiplier at full effect
 static const float ALT_LOD_RANGE     = 50000.0f; // altitude at which boost reaches full
 static const float ALT_LOD_DOT_MIN   = 0.3f;     // min cam-down·cam→chunk alignment
+static const float ALT_LOD_DOT_FULL  = 0.9f;     // alignment at which boost is at full
+static const float ALT_LOD_MIN_ALT_M = 100.0f;   // camera altitude below which boost is off
 
 static const float g_tanHalfFov = tanf(45.0f * MATH_PI / 360.0f);  // FOV = 45°
 
@@ -172,85 +175,109 @@ static bool isChunkOccludedByPlanetHorizon(const SphereBound& bound, const Frame
 }
 
 // ── SAT frustum culling ──────────────────────────────────────────────────────
-// Single-axis SAT test (Eberly projection): project OBB + frustum onto axis M.
-// Returns false if separated on this axis.
-static bool satAxis(const Vec3& M, const Vec3& oc, const Vec3 oa[3], const float oe[3], float xn, float yn) {
-    float MoC = M.x*oc.x + M.y*oc.y + M.z*oc.z;
-    float r   = fabsf(M.x*oa[0].x + M.y*oa[0].y + M.z*oa[0].z) * oe[0]
-              + fabsf(M.x*oa[1].x + M.y*oa[1].y + M.z*oa[1].z) * oe[1]
-              + fabsf(M.x*oa[2].x + M.y*oa[2].y + M.z*oa[2].z) * oe[2];
-    float obbMin = MoC - r, obbMax = MoC + r;
+// Single-axis SAT test (Eberly projection): project OBB + frustum onto `axis`.
+// Returns false iff the two projections are disjoint on this axis (separator).
+//
+//   obbCenter  — OBB centre in view space
+//   obbAxes[i] — unit OBB axes (i = 0..2)
+//   obbExtents[i] — OBB half-lengths along obbAxes[i]
+//   nearHalfW/H — near-plane half-width / half-height in view space
+static bool satAxis(const Vec3& axis,
+                    const Vec3& obbCenter,
+                    const Vec3 obbAxes[3],
+                    const float obbExtents[3],
+                    float nearHalfW, float nearHalfH) {
+    float centerProj = axis.x*obbCenter.x + axis.y*obbCenter.y + axis.z*obbCenter.z;
+    float obbRadius  = fabsf(axis.x*obbAxes[0].x + axis.y*obbAxes[0].y + axis.z*obbAxes[0].z) * obbExtents[0]
+                     + fabsf(axis.x*obbAxes[1].x + axis.y*obbAxes[1].y + axis.z*obbAxes[1].z) * obbExtents[1]
+                     + fabsf(axis.x*obbAxes[2].x + axis.y*obbAxes[2].y + axis.z*obbAxes[2].z) * obbExtents[2];
+    float obbMin = centerProj - obbRadius;
+    float obbMax = centerProj + obbRadius;
 
-    float MoX = fabsf(M.x), MoY = fabsf(M.y);
-    float p    = xn * MoX + yn * MoY;
-    float tau0 = SAT_Z_NEAR * M.z - p;
-    float tau1 = SAT_Z_NEAR * M.z + p;
-    if (tau0 < 0.0f) tau0 *= SAT_Z_FAR / SAT_Z_NEAR;
-    if (tau1 > 0.0f) tau1 *= SAT_Z_FAR / SAT_Z_NEAR;
-    return !(obbMin > tau1 || obbMax < tau0);
+    // Frustum projection: the near rectangle has extent (|axis.x|·nearHalfW + |axis.y|·nearHalfH)
+    // along `axis`, centred on (axis.z · SAT_Z_NEAR). Far extent scales by SAT_Z_FAR/SAT_Z_NEAR
+    // on whichever end crosses the origin.
+    float nearExtent = nearHalfW * fabsf(axis.x) + nearHalfH * fabsf(axis.y);
+    float frustumMin = SAT_Z_NEAR * axis.z - nearExtent;
+    float frustumMax = SAT_Z_NEAR * axis.z + nearExtent;
+    if (frustumMin < 0.0f) frustumMin *= SAT_Z_FAR / SAT_Z_NEAR;
+    if (frustumMax > 0.0f) frustumMax *= SAT_Z_FAR / SAT_Z_NEAR;
+    return !(obbMin > frustumMax || obbMax < frustumMin);
 }
 
 // Full 26-axis SAT test: AABB vs view-space frustum.
 // Tests: near/far, 4 side planes, 3 OBB axes, 6 OBB×frustum-right/up, 12 OBB×corner-edges.
-static bool satFrustumAABB(const float vm[16], float xn, float yn, const AABB& aabb) {
+static bool satFrustumAABB(const float viewMat[16], float nearHalfW, float nearHalfH, const AABB& aabb) {
     // Transform AABB corners to view space
-    auto tp = [&](float ax, float ay, float az) -> Vec3 {
+    auto toView = [&](float ax, float ay, float az) -> Vec3 {
         return {
-            vm[0]*ax + vm[4]*ay + vm[8]*az + vm[12],
-            vm[1]*ax + vm[5]*ay + vm[9]*az + vm[13],
-            vm[2]*ax + vm[6]*ay + vm[10]*az + vm[14]
+            viewMat[0]*ax + viewMat[4]*ay + viewMat[ 8]*az + viewMat[12],
+            viewMat[1]*ax + viewMat[5]*ay + viewMat[ 9]*az + viewMat[13],
+            viewMat[2]*ax + viewMat[6]*ay + viewMat[10]*az + viewMat[14]
         };
     };
-    Vec3 c0 = tp(aabb.mn.x, aabb.mn.y, aabb.mn.z);
-    Vec3 c1 = tp(aabb.mx.x, aabb.mn.y, aabb.mn.z);
-    Vec3 c2 = tp(aabb.mn.x, aabb.mx.y, aabb.mn.z);
-    Vec3 c3 = tp(aabb.mn.x, aabb.mn.y, aabb.mx.z);
+    Vec3 c0 = toView(aabb.mn.x, aabb.mn.y, aabb.mn.z);
+    Vec3 c1 = toView(aabb.mx.x, aabb.mn.y, aabb.mn.z);
+    Vec3 c2 = toView(aabb.mn.x, aabb.mx.y, aabb.mn.z);
+    Vec3 c3 = toView(aabb.mn.x, aabb.mn.y, aabb.mx.z);
 
-    Vec3 e0v = c1 - c0, e1v = c2 - c0, e2v = c3 - c0;
-    float l0 = MATH_VEC3_NORM_2(e0v), l1 = MATH_VEC3_NORM_2(e1v), l2 = MATH_VEC3_NORM_2(e2v);
+    Vec3 edgeU = c1 - c0, edgeV = c2 - c0, edgeW = c3 - c0;
+    float lenU = MATH_VEC3_NORM_2(edgeU);
+    float lenV = MATH_VEC3_NORM_2(edgeV);
+    float lenW = MATH_VEC3_NORM_2(edgeW);
     const float EPS = 1e-6f;
-    Vec3 oa[3] = {
-        l0 > EPS ? e0v * (1.0f/l0) : Vec3{1,0,0},
-        l1 > EPS ? e1v * (1.0f/l1) : Vec3{0,1,0},
-        l2 > EPS ? e2v * (1.0f/l2) : Vec3{0,0,1}
+    Vec3 obbAxes[3] = {
+        lenU > EPS ? edgeU * (1.0f/lenU) : Vec3{1,0,0},
+        lenV > EPS ? edgeV * (1.0f/lenV) : Vec3{0,1,0},
+        lenW > EPS ? edgeW * (1.0f/lenW) : Vec3{0,0,1}
     };
-    float oe[3] = { l0*0.5f, l1*0.5f, l2*0.5f };
-    Vec3 oc = { c0.x + 0.5f*(e0v.x+e1v.x+e2v.x),
-                c0.y + 0.5f*(e0v.y+e1v.y+e2v.y),
-                c0.z + 0.5f*(e0v.z+e1v.z+e2v.z) };
+    float obbExtents[3] = { lenU*0.5f, lenV*0.5f, lenW*0.5f };
+    Vec3 obbCenter = { c0.x + 0.5f*(edgeU.x+edgeV.x+edgeW.x),
+                       c0.y + 0.5f*(edgeU.y+edgeV.y+edgeW.y),
+                       c0.z + 0.5f*(edgeU.z+edgeV.z+edgeW.z) };
 
     // Near/far plane test
-    { float MoC = oc.z;
-      float r = fabsf(oa[0].z)*oe[0] + fabsf(oa[1].z)*oe[1] + fabsf(oa[2].z)*oe[2];
-      if ((MoC - r) > SAT_Z_NEAR || (MoC + r) < SAT_Z_FAR) return false; }
+    { float centerZ = obbCenter.z;
+      float radiusZ = fabsf(obbAxes[0].z)*obbExtents[0]
+                    + fabsf(obbAxes[1].z)*obbExtents[1]
+                    + fabsf(obbAxes[2].z)*obbExtents[2];
+      if ((centerZ - radiusZ) > SAT_Z_NEAR || (centerZ + radiusZ) < SAT_Z_FAR) return false; }
 
     // 4 side planes of frustum
-    { const Vec3 sn[4] = {{0,1,yn},{0,-1,yn},{1,0,xn},{-1,0,xn}};
-      for (int i = 0; i < 4; i++) if (!satAxis(sn[i], oc, oa, oe, xn, yn)) return false; }
+    { const Vec3 sideNormals[4] = {
+          {0,  1, nearHalfH}, {0, -1, nearHalfH},
+          {1,  0, nearHalfW}, {-1, 0, nearHalfW}};
+      for (int i = 0; i < 4; i++)
+          if (!satAxis(sideNormals[i], obbCenter, obbAxes, obbExtents, nearHalfW, nearHalfH)) return false; }
 
     // 3 OBB axes
-    for (int i = 0; i < 3; i++) if (!satAxis(oa[i], oc, oa, oe, xn, yn)) return false;
+    for (int i = 0; i < 3; i++)
+        if (!satAxis(obbAxes[i], obbCenter, obbAxes, obbExtents, nearHalfW, nearHalfH)) return false;
 
     // 6 OBB axis × frustum right/up cross products
     for (int i = 0; i < 3; i++) {
-        Vec3 M = {0.0f, oa[i].z, -oa[i].y};
-        if (fabsf(M.y)+fabsf(M.z) < EPS) continue;
-        if (!satAxis(M, oc, oa, oe, xn, yn)) return false;
+        Vec3 axis = {0.0f, obbAxes[i].z, -obbAxes[i].y};
+        if (fabsf(axis.y) + fabsf(axis.z) < EPS) continue;
+        if (!satAxis(axis, obbCenter, obbAxes, obbExtents, nearHalfW, nearHalfH)) return false;
     }
     for (int i = 0; i < 3; i++) {
-        Vec3 M = {-oa[i].z, 0.0f, oa[i].x};
-        if (fabsf(M.x)+fabsf(M.z) < EPS) continue;
-        if (!satAxis(M, oc, oa, oe, xn, yn)) return false;
+        Vec3 axis = {-obbAxes[i].z, 0.0f, obbAxes[i].x};
+        if (fabsf(axis.x) + fabsf(axis.z) < EPS) continue;
+        if (!satAxis(axis, obbCenter, obbAxes, obbExtents, nearHalfW, nearHalfH)) return false;
     }
 
     // 12 OBB axis × frustum corner-edge cross products
-    { const float zn = SAT_Z_NEAR;
-      const Vec3 rho[4] = {{-xn,yn,zn},{xn,yn,zn},{xn,-yn,zn},{-xn,-yn,zn}};
+    { const float zNear = SAT_Z_NEAR;
+      const Vec3 cornerRays[4] = {
+          {-nearHalfW,  nearHalfH, zNear},
+          { nearHalfW,  nearHalfH, zNear},
+          { nearHalfW, -nearHalfH, zNear},
+          {-nearHalfW, -nearHalfH, zNear}};
       for (int i = 0; i < 3; i++)
       for (int k = 0; k < 4; k++) {
-          Vec3 M = MATH_CROSS(oa[i], rho[k]);
-          if (MATH_VEC3_NORM_2(M) < EPS) continue;
-          if (!satAxis(M, oc, oa, oe, xn, yn)) return false;
+          Vec3 axis = MATH_CROSS(obbAxes[i], cornerRays[k]);
+          if (MATH_VEC3_NORM_2(axis) < EPS) continue;
+          if (!satAxis(axis, obbCenter, obbAxes, obbExtents, nearHalfW, nearHalfH)) return false;
       }
     }
     return true;
@@ -278,7 +305,7 @@ static float chunkScreenFraction(Chunk* c, const FrameContext& ctx) {
     float frac = (chunkRadius / dist) / g_tanHalfFov;
     float centerRadial = gridRadialDistance(c->gridCell, c->localCenter);
     float centerElev = centerRadial - PLANET_RADIUS;
-    float elevBias = 1.0f + 0.8f * smoothstep(0.0f, g_terrain.maxHeight, centerElev);
+    float elevBias  = 1.0f + LOD_ELEV_BIAS  * smoothstep(0.0f, g_terrain.maxHeight, centerElev);
     float nearBoost = 1.0f + LOD_NEAR_BOOST * smoothstep(LOD_NEAR_RADIUS, 0.0f, dist);
 
     // Altitude-LOD boost: when camera is high, increase detail for chunks below.
@@ -287,7 +314,7 @@ static float chunkScreenFraction(Chunk* c, const FrameContext& ctx) {
     // Uses ctx.cameraAltitude (terrain-aware signed distance above surface).
     float altBoost = 1.0f;
     float camAlt = static_cast<float>(ctx.cameraAltitude);
-    if (camAlt > 100.0f && dist > 1.0f) {
+    if (camAlt > ALT_LOD_MIN_ALT_M && dist > 1.0f) {
         Vec3 camDown = gridOffset(GRID_CELL_ZERO, planetCenter, ctx.cullCam.cell, ctx.cullCam.pos);
         float camDownLen = MATH_VEC3_NORM_2(camDown);
         if (camDownLen > 1.0f) {
@@ -296,8 +323,8 @@ static float chunkScreenFraction(Chunk* c, const FrameContext& ctx) {
             float dot = (offset.x * camDown.x + offset.y * camDown.y + offset.z * camDown.z)
                       * invDist * invDown;
             if (dot > ALT_LOD_DOT_MIN) {
-                float dotFactor = smoothstep(ALT_LOD_DOT_MIN, 0.9f, dot);
-                float altFactor = smoothstep(100.0f, ALT_LOD_RANGE, camAlt);
+                float dotFactor = smoothstep(ALT_LOD_DOT_MIN,   ALT_LOD_DOT_FULL, dot);
+                float altFactor = smoothstep(ALT_LOD_MIN_ALT_M, ALT_LOD_RANGE,    camAlt);
                 altBoost = 1.0f + (ALT_LOD_MAX_BOOST - 1.0f) * altFactor * dotFactor;
             }
         }
@@ -372,15 +399,26 @@ static float chunkDistSq(Chunk* c, const FrameContext& ctx) {
     return gridDistanceSq(c->gridCell, c->localCenter, ctx.cullCam.cell, ctx.cullCam.pos);
 }
 
+// Compare-and-swap for the sorting network: if d[a] > d[b], swap both d[] and order[].
+static inline void cmpSwap(float d[4], int order[4], int a, int b) {
+    if (d[a] > d[b]) {
+        float td = d[a]; d[a] = d[b]; d[b] = td;
+        int   ti = order[a]; order[a] = order[b]; order[b] = ti;
+    }
+}
+
 // Sort children by distance to cull camera (sorting network for 4 elements).
 // Nearest-first traversal ensures near chunks get split priority.
 static void sortChildrenByDistance(Chunk* children[4], int order[4], const FrameContext& ctx) {
     order[0] = 0; order[1] = 1; order[2] = 2; order[3] = 3;
     float d[4] = { chunkDistSq(children[0], ctx), chunkDistSq(children[1], ctx),
                    chunkDistSq(children[2], ctx), chunkDistSq(children[3], ctx) };
-    #define CSWAP(a, b) if (d[a] > d[b]) { float td=d[a]; d[a]=d[b]; d[b]=td; int ti=order[a]; order[a]=order[b]; order[b]=ti; }
-    CSWAP(0,1); CSWAP(2,3); CSWAP(0,2); CSWAP(1,3); CSWAP(1,2);
-    #undef CSWAP
+    // 5-comparator sorting network for n=4 (Batcher's).
+    cmpSwap(d, order, 0, 1);
+    cmpSwap(d, order, 2, 3);
+    cmpSwap(d, order, 0, 2);
+    cmpSwap(d, order, 1, 3);
+    cmpSwap(d, order, 1, 2);
 }
 
 // ── Recursive LOD update ─────────────────────────────────────────────────────

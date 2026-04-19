@@ -93,9 +93,14 @@ float perlin3d(float x, float y, float z) {
                              grad3d(perm[BB+1], x-1, y-1, z-1), u), v), w);
 }
 
+// Clamp helper used by the ridged-noise weight cascade.
+static inline float clamp01(float x) {
+    return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x);
+}
+
 // ── Period-free hashing ──────────────────────────────────────────────────────
 // Wang hash — maps arbitrary int coords to pseudo-random gradient index.
-// No period → safe for world-scale coordinates (R ≈ 600K).
+// No period → safe for world-scale coordinates (PLANET_RADIUS ≈ 1 M).
 static int ihash(int n) {
     unsigned int u = static_cast<unsigned int>(n);
     u = (u ^ 0xdeadbeefu) + (u << 4);
@@ -116,7 +121,7 @@ static float grad3d_hash(int ix, int iy, int iz, float x, float y, float z) {
     return ((h & 1) ? -u : u) + ((h & 2) ? -v : v);
 }
 
-// ── Hash-based Perlin 3D (period-free, safe for R=600K coords) ──────────────
+// ── Hash-based Perlin 3D (period-free, safe for planet-scale coords) ───────
 float perlin3d_large(float x, float y, float z) {
     int X = (int)floorf(x);
     int Y = (int)floorf(y);
@@ -263,7 +268,10 @@ Vec4n perlin3d_d(float px, float py, float pz) {
     return {value, dndx, dndy, dndz};
 }
 
-// Rotate octave coordinates to break grid alignment between fBm layers
+// Rotate octave coordinates to break axis alignment between fBm layers.
+// The rows of this matrix form an orthonormal basis; the particular values
+// are chosen so that no row is parallel to a cardinal axis, which hides the
+// cubic lattice of the underlying Perlin grid when octaves are summed.
 static inline void rotateOctave(float& x, float& y, float& z) {
     float nx =  0.00f*x + 0.80f*y + 0.60f*z;
     float ny = -0.80f*x + 0.36f*y - 0.48f*z;
@@ -306,9 +314,7 @@ FbmResult ridgedIQ(float x, float y, float z, int octaves, float persist) {
         float signal = 1.0f - sqrtf(absN);  // invert: ridges at zero-crossings
         signal = powf(fabsf(signal), 1.6f);
         signal *= weight;
-        weight = signal * 1.5f;
-        if (weight > 1.0f) weight = 1.0f;
-        if (weight < 0.0f) weight = 0.0f;
+        weight = clamp01(signal * 1.5f);
         float damp = 1.0f + d.x*d.x + d.y*d.y + d.z*d.z;
         a += b * signal / damp;
         d.x += b * n.y;
@@ -352,9 +358,7 @@ float ridgedP(float x, float y, float z, int octaves, float persist) {
         float signal = 1.0f - sqrtf(absN);
         signal = powf(fabsf(signal), 1.6f);
         signal *= weight;
-        weight = signal * 1.5f;
-        if (weight > 1.0f) weight = 1.0f;
-        if (weight < 0.0f) weight = 0.0f;
+        weight = clamp01(signal * 1.5f);
         value += signal * amplitude;
         frequency *= NOISE_LACUNARITY;
         amplitude *= persist;
@@ -371,9 +375,7 @@ float ridged(float x, float y, float z, int octaves) {
         float signal = 1.0f - sqrtf(absN);
         signal = powf(fabsf(signal), 1.6f);
         signal *= weight;
-        weight = signal * 1.5f;
-        if (weight > 1.0f) weight = 1.0f;
-        if (weight < 0.0f) weight = 0.0f;
+        weight = clamp01(signal * 1.5f);
         value += signal * amplitude;
         frequency *= NOISE_LACUNARITY;
         amplitude *= NOISE_PERSISTENCE;
