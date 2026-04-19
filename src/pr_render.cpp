@@ -42,10 +42,17 @@ ScopedTimer::~ScopedTimer() {
 }
 
 bool initRender() {
-    return g_meshPool.init(g_gpu.device, POOL_MAX_VERTICES, POOL_MAX_INDICES);
+    // Initialize mesh pool
+    if (!g_meshPool.init(g_gpu.device, POOL_MAX_VERTICES, POOL_MAX_INDICES)) {
+        std::fprintf(stderr, "Failed to initialize mesh pool\n");
+        return false;
+    }
+    
+    return true;
 }
 
 void destroyRender() {
+    // Cleanup mesh pool
     g_meshPool.destroy(g_gpu.device);
 }
 

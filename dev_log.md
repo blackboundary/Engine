@@ -298,6 +298,137 @@ GPU resolves each draw:
 
 ---
 
+## Frame Pacing & LOD Budget
+
+### The Problem
+
+The LOD tree can split infinitely fast if unconstrained. Without rate limiting, the worker queue saturates, GPU uploads stall, and frame time explodes. The solution is **adaptive budget headroom prediction**.
+
+### Budget Calculation
+
+Each frame, the LOD budget is computed as:
+
+```
+prevUpdateMs = g_frameStats.timeUpdateMs  (from previous frame)
+dt = current frame time (ms)
+headroom = TARGET_FRAME_TIME - dt + prevUpdateMs
+budget = clamp(headroom - SPLIT_BUDGET_MARGIN_MS, SPLIT_BUDGET_MIN_MS, SPLIT_BUDGET_MS)
+       = clamp(budget, 0.5ms, 6.0ms)
+```
+
+**Key insight:** `prevUpdateMs` is used as a **predictor** for the current frame's LOD update cost. If last frame's LOD update took 5 ms, this frame's budget is reduced by 5 ms to account for similar work.
+
+**Three-tier clamping:**
+- **Margin (1 ms):** Headroom buffer to prevent frame overruns
+- **Minimum (0.5 ms):** Floor ensures at least some splits happen even under frame pressure
+- **Cap (6 ms):** Ceiling prevents excessive LOD detail accumulation
+
+### Deferred Upload Timing
+
+```
+WRONG (serialises GPU):              CORRECT (GPU idle):
+  LOD update                           LOD update
+  render pass                          render pass
+  pollSplitResults()                   submit
+    copy pass (GPU busy)               SDL_Delay()  ← GPU drains render
+    (stalls 5–9 ms)                    pollSplitResults()  ← GPU idle
+  submit                               copy pass lands here
+```
+
+`pollSplitResults()` runs **after** `SDL_Delay()` to hit an idle GPU. This avoids serialization with in-flight render passes and saves 5–9 ms per frame.
+
+### Two Independent Rate Limiters
+
+**1. Wall-clock deadline (hard stop):**
+```
+splitDeadline = SDL_GetPerformanceCounter() + budget_ticks
+update() returns early if SDL_GetPerformanceCounter() >= splitDeadline
+```
+Prevents LOD update from exceeding the frame budget, even mid-traversal.
+
+**2. Per-frame cap (queue-depth adaptive):**
+```
+q = g_requestQueue.size()
+g_splitsCapThisFrame = max(4, MAX_SPLITS_PER_FRAME - q/8)
+
+q=0   → cap=16  (full rate)
+q=64  → cap=8   (half rate)
+q=96  → cap=4   (minimum)
+```
+Backs off when workers are saturated, preventing queue explosion.
+
+---
+
+## Chunk Culling Pipeline
+
+### Three-Stage Culling (in order)
+
+Culling runs in this specific order to minimize expensive SAT tests:
+
+**Stage 1 — Near Guard (O(1), always passes for root chunks)**
+```
+if camera is inside or touching chunk AABB → always visible
+```
+Prevents the camera's own chunk from being culled. Root chunks (radius ~850 km) always pass this test.
+
+**Stage 2 — Horizon Occlusion (O(1), optional via F2)**
+```
+Tangent-plane test: dot(camVec, chunkVec) + |camVec| × bound.radius < PLANET_RADIUS²
+```
+Culls chunks fully behind the planet. `bound.radius` includes `chunkBoundSlack = 3 × maxHeight + 8 m`, so terrain peaks near the limb stay visible. Disabled when camera is at or below the surface.
+
+**Stage 3 — SAT Frustum Test (O(26), expensive)**
+```
+26-axis Separating Axis Test between chunk AABB and view frustum
+Tests: near/far planes, 4 side planes, 3 OBB axes, 6 cross products, 12 corner-edge cross products
+```
+
+**Why this order matters:** Near guard and horizon tests are O(1) and reject ~80% of chunks. Only ~20% reach the expensive SAT test, saving significant CPU time.
+
+### Horizon Occlusion Details
+
+The horizon test uses a **finite far clamp** `SAT_Z_FAR = -1e7` in view space. This is a deliberate approximation — the SAT cannot represent a truly infinite frustum, and `-1e7` is far enough to never incorrectly cull visible geometry.
+
+---
+
+## LOD Update & Split Budget Enforcement
+
+### Nearest-First Traversal
+
+The LOD tree is traversed **nearest-first** to ensure the split budget is spent on the closest chunks:
+
+```
+update(chunk):
+  if shouldSplit && visible:
+    if isLeaf && !pendingSplit && budget remaining:
+      requestSplit(c)
+    if !isLeaf:
+      sort children by distance (nearest first)  ← KEY
+      recurse each child
+```
+
+Without nearest-first sorting, distant siblings could starve near-camera LOD, causing visible pop-in.
+
+### Split Budget Deadline Check
+
+```
+if (SDL_GetPerformanceCounter() >= ctx.splitDeadline) return;
+```
+
+This hard stops the LOD update mid-traversal when the frame budget is exhausted. The tree is left in a partially-updated state, which is fine — the next frame will continue from where it left off.
+
+### Per-Frame Split Cap Enforcement
+
+```
+update() checks: if (g_splitsThisFrame >= g_splitsCapThisFrame) return;
+update() increments: g_splitsThisFrame++ after each requestSplit()
+updatePlanet() resets: g_splitsThisFrame = 0 at frame start
+```
+
+This is the enforcement mechanism for the per-frame cap. If the cap is reached, no more splits are queued until the next frame.
+
+---
+
 ## Mesh Pool System
 
 ### Why It Exists
@@ -361,19 +492,19 @@ struct MeshPool {
 
 ```
 GPU MEMORY — allocated once at startup
-  POOL_MAX_VERTICES = 16384 × 1300 = 21,299,200 verts  (~813 MB; source comment says ~20 MB — wrong)
-  POOL_MAX_INDICES  = 16384 × 2400 = 39,321,600 idx    (~150 MB)
+  POOL_MAX_VERTICES = 16384 × 1221 = 20,004,864 verts  (~762 MB VBO)
+  POOL_MAX_INDICES  = 16384 × 6912 = 113,246,208 idx   (~432 MB IBO)
 
-pool VBO  [0 ──────────────────────────────────────────── 21,299,200 verts]
+pool VBO  [0 ──────────────────────────────────────────── 20,004,864 verts]
            │                                                               │
            ├──[  A  ]──┬──[  B  ]──┬──[  C  ]──┬──[  D  ]──┬──[ FREE ]──┤
            │  v:0       │  v:1221   │  v:2442   │  v:3663   │  v:4884    │
            │  n:1221    │  n:1221   │  n:1221   │  n:1221   │            │
            └────────────┴───────────┴───────────┴───────────┴────────────┘
 
-pool IBO  [0 ──────────────────────────────────────────── 39,321,600 idx]
+pool IBO  [0 ──────────────────────────────────────────── 113,246,208 idx]
            ├──[  A  ]──┬──[  B  ]──┬──[  C  ]──┬──[  D  ]──┬──[ FREE ]──┤
-           │  i:0       │  i:2304   │  i:4608   │  i:6912   │  i:9216    │
+           │  i:0       │  i:6912   │  i:13824  │  i:20736  │  i:27648   │
            └────────────┴───────────┴───────────┴───────────┴────────────┘
 
 CPU:  usedVertices=4884  usedIndices=9216  freeList=[]
@@ -401,7 +532,7 @@ alloc(vertexCount, indexCount):
 
 ```
 Chunk B merges → freeMeshSlot(B->mesh):
-  freeList.push_back({vOff:1221, iOff:2304, vCap:1221, iCap:2304})
+  freeList.push_back({vOff:1221, iOff:6912, vCap:1221, iCap:6912})
 
 GPU buffer unchanged — B's region is stale but not erased:
   [  A  ][░░░░B░░░░][  C  ][  D  ][ FREE ]
@@ -439,6 +570,90 @@ uploadMeshBatched(mesh, copyPass, transfers):
 - **F7** — `g_meshPool.validate()`: checks free-list entries within bounds, no overlapping slots, high-water mark not exceeded. Structural checks always compiled in; `allocCount` check requires `MESH_POOL_DEBUG`.
 - **F8** — toggle pool/legacy mode (full planet rebuild, for benchmarking)
 - **`MESH_POOL_DEBUG`** compile flag — enables `allocCount` tracking and double-free detection in `free()`
+
+### Pool Capacity & Constraints
+
+**Fixed sizing — no runtime resizing:**
+```
+POOL_MAX_CHUNKS   = 16384 slots
+POOL_MAX_VERTICES = 16384 × 1221 = ~20.0M verts (~762 MB VBO)
+POOL_MAX_INDICES  = 16384 × 6912 = ~113.2M indices (~432 MB IBO)
+```
+
+The pool is allocated once at startup and **never resized**. Resizing would require GPU sync complexity and buffer reallocation during runtime, which conflicts with the deferred upload pipeline.
+
+**Failure mode — pool exhaustion:**
+If `alloc()` fails (pool full), `uploadMesh()` and `uploadMeshBatched()` return false. The caller must handle cleanup:
+- Free the mesh slot and retry, or
+- Skip the upload and leave the chunk unrefined
+
+**Prevention strategy:**
+Monitor F6 stats. If utilization approaches 95%, reduce LOD detail or increase `POOL_MAX_CHUNKS`. No runtime recovery — must rebuild planet or restart.
+
+### Allocation Strategy — Bump + Free-List
+
+**Primary: Bump allocator (O(1))**
+```
+if usedVertices + vertexCount > totalVertexCapacity: return false
+slot.vertexOffset = usedVertices
+usedVertices += vertexCount
+```
+
+**Secondary: Free-list recycling (O(1))**
+When a chunk merges, its slot is returned to the free-list:
+```
+freeList.push_back({vertexOffset, indexOffset})
+```
+
+Next allocation searches the free-list first. If a matching slot is found, it's reused. Otherwise, bump allocate.
+
+**Key property — uniform chunk sizing:**
+All chunk slots are exactly `CHUNK_VERT_COUNT = 1221` verts and `CHUNK_IDX_COUNT = 6912` indices. This uniformity prevents fragmentation — the free-list never has unusable gaps. Non-chunk allocations (e.g., player mesh) are never recycled, so they don't pollute the free-list.
+
+### Pool Lifecycle
+
+**Phase 1 — Allocation:**
+`uploadMesh()` or `uploadMeshBatched()` calls `g_meshPool.alloc()` (mutex-protected). Failure returns false; caller must handle cleanup.
+
+**Phase 2 — Upload:**
+Transfer buffers copy CPU mesh data to GPU pool offsets:
+- VBO: `slot.vertexOffset × sizeof(Vertex)`
+- IBO: `slot.indexOffset × sizeof(uint32_t)`
+
+**Phase 3 — Free:**
+`freeMeshSlot()` → `g_meshPool.free()` returns slot to free-list when chunk merges or is deleted. Only chunk-sized slots are recycled.
+
+**Key insight:** Pool slots are tied to chunk lifetime. Merging a chunk immediately frees its slot for reuse.
+
+### Command Recording Optimization
+
+**Performance gain — 4.1× faster at ~900 draws:**
+
+| Mode | ~900 draws | ~1500 draws |
+|---|---|---|
+| Pool draw avg | 0.40 ms | — |
+| Legacy draw avg | 1.63 ms | 3.11 ms |
+
+CPU draw time is the bottleneck, not GPU submit time (~0.27 ms in both modes).
+
+**Why the speedup:**
+
+| Aspect | Legacy | Pool |
+|---|---|---|
+| VBO binds | N (per chunk) | 1 (once) |
+| IBO binds | N (per chunk) | 1 (once) |
+| UBO push | 96 bytes × N | 96 bytes × 1 + 16 bytes × N |
+| Total per-draw cost | 96 bytes | 16 bytes |
+
+Per-draw push cost: 96 bytes (old MVP) → 16 bytes (current ChunkUBO). This improves CPU cache efficiency and command buffer throughput.
+
+**Draw loop optimization:**
+```
+Single VBO/IBO bind + single FrameUBO push (once per frame)
++ per-chunk ChunkUBO push (16 bytes)
++ indexed draw with slot offsets
+= 4.1× faster than per-chunk bind+push+draw
+```
 
 ---
 
@@ -858,3 +1073,4 @@ draws=N culled=N tris=N lvl=N/17 lod=Xms draw=Xms sub=Xms q=N rdy=N up=N vsp=N a
 | `alt` | Camera altitude above terrain (m) |
 
 Title bar: `Planet [POOL|LEGACY] [DEBUG] | Xms | N FPS | N draws | N tris | lvl N/17 | alt X`
+

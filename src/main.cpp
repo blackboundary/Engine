@@ -199,9 +199,9 @@ int main(int, char**)
                 if      (e.key.key == SDLK_ESCAPE) { mouseLocked = !mouseLocked; SDL_SetWindowRelativeMouseMode(window, mouseLocked); }
                 else if (e.key.key == SDLK_1)      g_gpu.pipeline = g_gpu.wirePipeline;
                 else if (e.key.key == SDLK_0)      g_gpu.pipeline = g_gpu.fillPipeline;
-                else if (e.key.key == SDLK_2)      g_cam.speed = 100.0f;
-                else if (e.key.key == SDLK_3)      g_cam.speed = 1000.0f;
-                else if (e.key.key == SDLK_4)      g_cam.speed = 5000.0f;
+                else if (e.key.key == SDLK_2)      g_cam.speed = CAMERA_SPEED;
+                else if (e.key.key == SDLK_3)      g_cam.speed = CAMERA_SPEED * 10.0f;
+                else if (e.key.key == SDLK_4)      g_cam.speed = CAMERA_SPEED * 100.0f;
                 else if (e.key.key == SDLK_W)      keyW = true;
                 else if (e.key.key == SDLK_S)      keyS = true;
                 else if (e.key.key == SDLK_A)      keyA = true;

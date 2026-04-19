@@ -13,6 +13,7 @@ inline constexpr int   TARGET_FPS           = 60;
 inline constexpr int   MAX_SPLITS_PER_FRAME = 16;        // max background splits queued
 inline constexpr int   NUM_MESH_WORKERS     = 8;         // background mesh gen threads
 inline constexpr float SUN_ORBIT_SPEED      = 0.6f;
+inline constexpr float CAMERA_SPEED        = 100.0f;  
 
 // ── Exact vertex/index counts per chunk at GRID=32 (including edge skirts) ───
 // Vertices: (GRID+1)*(GRID+1) main grid + 4*(GRID+1) skirt verts = 1089 + 132 = 1221
