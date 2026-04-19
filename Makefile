@@ -35,12 +35,19 @@ all: shaders $(APPNAME)
 
 # Shader compilation — .glsl → .spv (auto-rebuilt when source changes)
 .PHONY: shaders
-shaders: $(SHADERDIR)/vert.spv $(SHADERDIR)/frag.spv
+shaders: $(SHADERDIR)/vert.spv $(SHADERDIR)/frag.spv \
+         $(SHADERDIR)/sky_vert.spv $(SHADERDIR)/sky_frag.spv
 
 $(SHADERDIR)/vert.spv: $(SHADERDIR)/vert.glsl
 	$(GLSLC) -fshader-stage=vert $< -o $@
 
 $(SHADERDIR)/frag.spv: $(SHADERDIR)/frag.glsl
+	$(GLSLC) -fshader-stage=frag $< -o $@
+
+$(SHADERDIR)/sky_vert.spv: $(SHADERDIR)/sky_vert.glsl
+	$(GLSLC) -fshader-stage=vert $< -o $@
+
+$(SHADERDIR)/sky_frag.spv: $(SHADERDIR)/sky_frag.glsl
 	$(GLSLC) -fshader-stage=frag $< -o $@
 
 # Builds the app

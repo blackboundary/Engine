@@ -14,6 +14,11 @@
 // The full MVP is reconstructed as:  VP * translate(offset) * pos
 // This avoids baking the translation into the VP matrix, allowing the VP
 // to be shared across all chunks in the same frame.
+//
+// OUTPUTS
+//   fragNormal, fragSunDir, fragBaseColor, fragElevation, fragRadialUp — as before.
+//   fragViewRay — camera-relative position of the vertex, used by the fragment
+//                 shader to ray-march aerial perspective through the atmosphere.
 // ============================================================================
 
 #version 450
@@ -40,6 +45,7 @@ layout(location = 1) flat out vec3 fragSunDir;
 layout(location = 2) flat out vec4 fragBaseColor;
 layout(location = 3) out float fragElevation;
 layout(location = 4) out vec3 fragRadialUp;
+layout(location = 5) out vec3 fragViewRay;  // world-space position relative to the camera
 
 void main()
 {
@@ -51,5 +57,6 @@ void main()
 
     // Translate vertex by chunk offset, then apply rotation-only VP
     vec3 worldPos = inPos + chunkOffset.xyz;
+    fragViewRay   = worldPos;
     gl_Position   = viewProj * vec4(worldPos, 1.0);
 }
