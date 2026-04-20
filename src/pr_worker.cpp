@@ -19,6 +19,7 @@
 #include "pr_render.h"
 #include "pr_config.h"
 #include <SDL3/SDL.h>
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 
@@ -114,10 +115,23 @@ void requestSplit(Chunk* c) {
 void pollSplitResults() {
     g_uploadsThisFrame = 0;
 
+    // Cap the number of parent results drained per frame.  Previously this
+    // code did results.swap(g_resultQueue) and processed the entire backlog
+    // in a single frame.  During rapid descent into high-LOD near-surface
+    // flight, workers can enqueue hundreds of results between frames, and
+    // draining them all in one frame produced the correlated `peak upl` and
+    // `peak sub` stalls observed in the post-PR#9 trace.  With a per-frame
+    // cap the tail bleeds off over 2–4 frames, capping the worst-case upload
+    // cost at MAX_UPLOADS_PER_FRAME * (per-result upload cost).
     std::deque<SplitResult> results;
     {
         std::lock_guard<std::mutex> lock(g_resultMutex);
-        results.swap(g_resultQueue);
+        int const n = std::min<int>(MAX_UPLOADS_PER_FRAME,
+                                    static_cast<int>(g_resultQueue.size()));
+        for (int i = 0; i < n; i++) {
+            results.push_back(std::move(g_resultQueue.front()));
+            g_resultQueue.pop_front();
+        }
     }
     if (results.empty()) return;
 

@@ -74,9 +74,31 @@ struct FrameStats {
     float timeAcquireMs = 0.0f;   // SDL_AcquireGPU* wait (GPU backpressure)
     float timeWallMs    = 0.0f;   // full CPU wall-clock time for the frame
 
+    // Accumulating this-frame counters — merge() / freeChunkSubtree() add
+    // to these from pr_chunk.cpp.  Zeroed at top of each frame, not inside
+    // reset() (reset() is called before timers that must survive into the
+    // next frame for LOD-budget calculation).
+    float timeMergeMs       = 0.0f;  // sum of all merge() calls this frame
+    int   mergeCount        = 0;     // number of merge() invocations this frame
+    int   freedChunkCount   = 0;     // total Chunk deletions via freeChunkSubtree
+
+    // Worker-queue snapshot (filled in from workerGetStats() near end of frame).
+    int   queuePending      = 0;     // request queue size (worker input)
+    int   queueReady        = 0;     // result queue size (awaiting upload)
+    int   queueUploaded     = 0;     // parent meshes uploaded this frame
+
     // Resets per-frame counters only. Timer fields (timeUpdateMs etc.) are NOT
     // reset — they persist as previous-frame measurements used by the LOD budget.
     void reset() { drawCalls = triCount = cullCount = maxLOD = 0; }
+
+    // Zero the merge/free/queue counters at the start of a frame.  Kept
+    // separate from reset() because reset() is called before timeUpdateMs
+    // needs to survive into the next frame.
+    void resetFrameCounters() {
+        timeMergeMs = 0.0f;
+        mergeCount = freedChunkCount = 0;
+        queuePending = queueReady = queueUploaded = 0;
+    }
 };
 extern FrameStats g_frameStats;
 
