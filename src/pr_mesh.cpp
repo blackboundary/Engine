@@ -86,8 +86,15 @@ void MeshPool::destroy(SDL_GPUDevice* dev) {
 bool MeshPool::alloc(uint32_t vertexCount, uint32_t indexCount, MeshSlot& outSlot) {
     std::lock_guard<std::mutex> lock(mutex);
 
-    // Try free list first — O(1) pop, raw offsets stored directly
-    if (!freeSlots.empty()) {
+    // Try free list first — O(1) pop, raw offsets stored directly.
+    // Free-list entries are always chunk-sized (see MeshPool::free below),
+    // so we only recycle them for chunk-sized requests.  Non-chunk
+    // allocations (e.g. the player sphere mesh) must bump-allocate, otherwise
+    // they would steal a chunk-sized region, store a smaller vertexCount/
+    // indexCount, and on free() the size check would reject it — permanently
+    // leaking that pool slot.
+    if (vertexCount == CHUNK_VERT_COUNT && indexCount == CHUNK_IDX_COUNT
+        && !freeSlots.empty()) {
         FreeEntry fe = freeSlots.front();
         freeSlots.pop_front();
         outSlot.vertexOffset = fe.vertexOffset;

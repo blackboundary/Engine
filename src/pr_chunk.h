@@ -37,6 +37,13 @@ struct Chunk {
     Face face;                      // which of 6 cube faces
     bool isLeaf = true;             // true if no children
     bool pendingSplit = false;       // true if background split is queued
+    // Monotonic generation id for the in-flight worker split.  Set by
+    // requestSplit() and copied into the SplitRequest/SplitResult so the
+    // result can be matched against the validity set without using a raw
+    // Chunk* (which would be ABA-vulnerable to allocator address reuse if
+    // the chunk is freed and a new one is allocated at the same address
+    // before the worker result arrives).  Zero when no split is in flight.
+    uint64_t pendingSplitGen = 0;
     Chunk* children[4]{};           // quadtree children (NW, NE, SW, SE)
     Vec3d worldCenter{};            // double-precision center (for floating origin)
     GridCell gridCell{};            // floating-origin cell

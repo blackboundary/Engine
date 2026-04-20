@@ -5,11 +5,13 @@
 // chunks, generates meshes (CPU-only, no GPU access), then pushes to result
 // queue.  Main thread calls pollSplitResults() to batch-upload.
 //
-// requestSplit: marks chunk as pendingSplit, adds to validity set, enqueues.
+// requestSplit: marks chunk as pendingSplit, assigns a fresh generation id,
+// adds the gen to the validity set, enqueues.
 //
-// pollSplitResults: drains result queue, validates against g_validSplitParents
-// (rejects orphaned results from merged parents), batch-uploads all valid
-// meshes in a single GPU copy pass.
+// pollSplitResults: drains result queue, validates each result by its gen
+// against g_validSplitGens (rejects orphaned results from merged/freed
+// parents — ABA-safe even when a parent's address is recycled), batch-uploads
+// all valid meshes in a single GPU copy pass.
 // ══════════════════════════════════════════════════════════════════════════════
 #include "pr_worker.h"
 #include "pr_chunk.h"
@@ -26,7 +28,11 @@ static std::mutex g_resultMutex;
 static std::deque<SplitResult> g_resultQueue;
 static std::atomic<bool> g_workerRunning{false};
 static std::vector<std::thread> g_workerThreads;
-std::unordered_set<Chunk*> g_validSplitParents;
+std::unordered_set<uint64_t> g_validSplitGens;
+// Monotonic counter for split generation ids.  Touched only from the main
+// thread (requestSplit), so no synchronization needed.  Starts at 1 so that
+// 0 is reserved as the "no pending split" sentinel value on Chunk.
+static uint64_t g_nextSplitGen = 1;
 static int g_uploadsThisFrame = 0;
 
 // Worker thread: dequeue requests, generate CPU meshes, enqueue results.
@@ -50,6 +56,7 @@ static void meshWorkerFunc() {
 
         SplitResult result;
         result.parent = req.parent;
+        result.gen    = req.gen;
         result.children[0] = new Chunk{req.u0, req.v0, um,     vm,     req.level+1, req.face};
         result.children[1] = new Chunk{um,     req.v0, req.u1, vm,     req.level+1, req.face};
         result.children[2] = new Chunk{req.u0, vm,     um,     req.v1, req.level+1, req.face};
@@ -80,13 +87,21 @@ void stopMeshWorker() {
 
 // Enqueue a background split for chunk c.
 // Asserts: c must not already be pending, and must be a leaf.
+//
+// Each request is tagged with a fresh monotonic generation id (stored both
+// on the chunk and in the request); pollSplitResults uses the gen — not the
+// raw Chunk* — to decide whether the matching result is still live.  This
+// keeps us safe even if the chunk is freed and the C++ allocator hands the
+// same address back to a brand-new chunk before the worker result arrives.
 void requestSplit(Chunk* c) {
-    assert(g_validSplitParents.find(c) == g_validSplitParents.end());
+    assert(c->pendingSplitGen == 0);
     assert(c->isLeaf);
-    c->pendingSplit = true;
-    g_validSplitParents.insert(c);
+    uint64_t const gen = g_nextSplitGen++;
+    c->pendingSplit    = true;
+    c->pendingSplitGen = gen;
+    g_validSplitGens.insert(gen);
     std::lock_guard<std::mutex> lock(g_requestMutex);
-    g_requestQueue.push_back({c, c->u0, c->v0, c->u1, c->v1, c->level, c->face});
+    g_requestQueue.push_back({c, gen, c->u0, c->v0, c->u1, c->v1, c->level, c->face});
 }
 
 // Drain result queue, validate parents, batch-upload meshes in one submit.
@@ -109,12 +124,21 @@ void pollSplitResults() {
     std::vector<SplitResult> valid;
     valid.reserve(results.size());
     for (auto& result : results) {
-        auto it = g_validSplitParents.find(result.parent);
-        if (it == g_validSplitParents.end()) {
+        auto it = g_validSplitGens.find(result.gen);
+        if (it == g_validSplitGens.end()) {
+            // Stale result: parent was merged/freed (or its address was
+            // recycled for a different chunk after a free).  Discard the
+            // children and do NOT touch result.parent — the address may
+            // belong to deleted memory or to an unrelated live chunk.
             for (int i = 0; i < 4; i++) delete result.children[i];
         } else {
+            // gen still in the set => parent has not been merged or freed
+            // since requestSplit, so result.parent is the same chunk we
+            // started this split for and is still pendingSplit (=> still a
+            // leaf with the originally-requested gen).
             assert(result.parent->isLeaf);
-            g_validSplitParents.erase(it);
+            assert(result.parent->pendingSplitGen == result.gen);
+            g_validSplitGens.erase(it);
             valid.push_back(result);
         }
     }
@@ -144,7 +168,8 @@ void pollSplitResults() {
                 delete result.children[i];
                 result.children[i] = nullptr;
             }
-            result.parent->pendingSplit = false;
+            result.parent->pendingSplit    = false;
+            result.parent->pendingSplitGen = 0;
             continue;
         }
         for (int i = 0; i < 4; i++) meshesToUpload.push_back(&result.children[i]->mesh);
@@ -162,7 +187,8 @@ void pollSplitResults() {
                 delete result.children[i];
                 result.children[i] = nullptr;
             }
-            result.parent->pendingSplit = false;
+            result.parent->pendingSplit    = false;
+            result.parent->pendingSplitGen = 0;
         }
         return;
     }
@@ -175,7 +201,8 @@ void pollSplitResults() {
                 delete result.children[i];
                 result.children[i] = nullptr;
             }
-            result.parent->pendingSplit = false;
+            result.parent->pendingSplit    = false;
+            result.parent->pendingSplitGen = 0;
         }
         return;
     }
@@ -183,8 +210,9 @@ void pollSplitResults() {
     for (auto& result : toAttach) {
         Chunk* c = result.parent;
         for (int i = 0; i < 4; i++) c->children[i] = result.children[i];
-        c->isLeaf = false;
-        c->pendingSplit = false;
+        c->isLeaf            = false;
+        c->pendingSplit      = false;
+        c->pendingSplitGen   = 0;
         g_uploadsThisFrame++;
     }
 
