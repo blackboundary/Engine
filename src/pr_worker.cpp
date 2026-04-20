@@ -148,7 +148,7 @@ void pollSplitResults() {
             // recycled for a different chunk after a free).  Discard the
             // children and do NOT touch result.parent — the address may
             // belong to deleted memory or to an unrelated live chunk.
-            for (int i = 0; i < 4; i++) delete result.children[i];
+            for (int i = 0; i < 4; i++) freeChunk(result.children[i]);
         } else {
             // gen still in the set => parent has not been merged or freed
             // since requestSplit, so result.parent is the same chunk we
@@ -183,7 +183,7 @@ void pollSplitResults() {
         }
         if (!allOk) {
             for (int i = 0; i < 4; i++) {
-                delete result.children[i];
+                freeChunk(result.children[i]);
                 result.children[i] = nullptr;
             }
             result.parent->pendingSplit    = false;
@@ -202,7 +202,7 @@ void pollSplitResults() {
         for (auto& result : toAttach) {
             for (int i = 0; i < 4; i++) {
                 freeMeshSlot(result.children[i]->mesh);
-                delete result.children[i];
+                freeChunk(result.children[i]);
                 result.children[i] = nullptr;
             }
             result.parent->pendingSplit    = false;
@@ -216,7 +216,7 @@ void pollSplitResults() {
         for (auto& result : toAttach) {
             for (int i = 0; i < 4; i++) {
                 freeMeshSlot(result.children[i]->mesh);
-                delete result.children[i];
+                freeChunk(result.children[i]);
                 result.children[i] = nullptr;
             }
             result.parent->pendingSplit    = false;
