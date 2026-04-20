@@ -103,7 +103,9 @@ bool shouldMerge(Chunk* c, const FrameContext& ctx);
 void split(Chunk* c);                  // synchronous split + immediate upload
 void merge(Chunk* c);                  // collapse children, release GPU buffers
 void update(Chunk* c, const FrameContext& ctx);  // recursive LOD update
-void freeChunkSubtree(Chunk* c);       // recursive free (cancels pending, deletes)
+void freeChunkSubtree(Chunk* c);       // recursive free (cancels pending, releases slots, enqueues for deferred deletion)
+void processDeferredDeletions(int maxThisFrame);  // pop up to N chunks from g_deletionQueue and delete them
+int  deferredDeletionQueueSize();      // current size of the deletion queue (for diagnostics)
 
 // Planet lifecycle
 void initPlanet();                     // create 6 root face chunks
