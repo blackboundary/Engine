@@ -58,10 +58,14 @@ static void meshWorkerFunc() {
         SplitResult result;
         result.parent = req.parent;
         result.gen    = req.gen;
-        result.children[0] = new Chunk{req.u0, req.v0, um,     vm,     req.level+1, req.face};
-        result.children[1] = new Chunk{um,     req.v0, req.u1, vm,     req.level+1, req.face};
-        result.children[2] = new Chunk{req.u0, vm,     um,     req.v1, req.level+1, req.face};
-        result.children[3] = new Chunk{um,     vm,     req.u1, req.v1, req.level+1, req.face};
+        // allocChunk() pulls from the shared slab allocator (thread-safe via
+        // an internal mutex).  Previously these were CRT `new Chunk`, which
+        // on rapid LOD churn contributed to the deletion-burst stall on the
+        // main thread (the matching `delete` landed in processDeferredDeletions).
+        result.children[0] = allocChunk(req.u0, req.v0, um,     vm,     req.level+1, req.face);
+        result.children[1] = allocChunk(um,     req.v0, req.u1, vm,     req.level+1, req.face);
+        result.children[2] = allocChunk(req.u0, vm,     um,     req.v1, req.level+1, req.face);
+        result.children[3] = allocChunk(um,     vm,     req.u1, req.v1, req.level+1, req.face);
 
         for (int i = 0; i < 4; i++)
             result.children[i]->mesh = generateMesh(result.children[i]);

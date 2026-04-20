@@ -32,6 +32,9 @@
 #include <cassert>
 #include <algorithm>
 #include <vector>
+#include <mutex>
+#include <atomic>
+#include <new>
 
 extern Vec3 planetCenter;
 
@@ -64,6 +67,106 @@ static int g_splitsCapThisFrame = 16;
 
 // Planet roots
 std::vector<Chunk*> roots;
+
+// ── Chunk slab allocator ─────────────────────────────────────────────────────
+// Fixed-capacity pre-allocated pool.  16384 slots covers observed peak live
+// chunks (~2k under rapid mouse-look at top LOD) with ~8× headroom.  At
+// sizeof(Chunk) ~ 300 bytes the slab is ~5 MB.  See pr_chunk.h for design
+// notes and thread-safety guarantees.
+static constexpr int CHUNK_POOL_CAPACITY = 16384;
+
+// Aligned raw storage: we placement-new Chunk into each slot on alloc and
+// call the destructor on free.  Zero-initialised by the loader (BSS).
+alignas(Chunk) static unsigned char g_chunkSlabStorage[sizeof(Chunk) * CHUNK_POOL_CAPACITY];
+static Chunk* const g_chunkSlab      = reinterpret_cast<Chunk*>(g_chunkSlabStorage);
+static Chunk* const g_chunkSlabEnd   = g_chunkSlab + CHUNK_POOL_CAPACITY;
+
+// Freelist and its guard.  Contention between 8 workers + main thread is
+// bounded: allocChunk / freeChunk hold the mutex only to pop/push a pointer.
+static std::vector<Chunk*> g_chunkFreeList;
+static std::mutex          g_chunkAllocMutex;
+static bool                g_chunkAllocInited = false;
+
+// Diagnostics — atomics so getters don't need the mutex.
+static std::atomic<int> g_chunkPoolInUse{0};
+static std::atomic<int> g_chunkPoolHighWater{0};
+static std::atomic<int> g_chunkHeapFallbackCount{0};
+
+void initChunkAllocator() {
+    if (g_chunkAllocInited) return;
+    g_chunkFreeList.reserve(CHUNK_POOL_CAPACITY);
+    // Push back-to-front so the first alloc pops slot[0] (better cache
+    // locality for the first live chunks).
+    for (int i = CHUNK_POOL_CAPACITY - 1; i >= 0; i--) {
+        g_chunkFreeList.push_back(&g_chunkSlab[i]);
+    }
+    g_chunkAllocInited = true;
+}
+
+void destroyChunkAllocator() {
+    // Anything still in the freelist has already had its destructor run
+    // on freeChunk().  Anything outside the freelist is a live chunk that
+    // the caller failed to free — leaks are reported by the slab high-water
+    // vs in-use counters.  Nothing to physically delete (slab is static
+    // storage); just reset bookkeeping.
+    std::lock_guard<std::mutex> lk(g_chunkAllocMutex);
+    g_chunkFreeList.clear();
+    g_chunkAllocInited = false;
+}
+
+Chunk* allocChunk(float u0, float v0, float u1, float v1, int level, Face face) {
+    Chunk* c = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_chunkAllocMutex);
+        if (!g_chunkFreeList.empty()) {
+            c = g_chunkFreeList.back();
+            g_chunkFreeList.pop_back();
+        }
+    }
+    if (c == nullptr) {
+        // Pool exhausted — fall back to CRT heap to keep the frame alive.
+        // Log exactly once to flag the condition; repeated fallbacks are
+        // silent to avoid console spam.
+        int prev = g_chunkHeapFallbackCount.fetch_add(1, std::memory_order_relaxed);
+        if (prev == 0) {
+            SDL_Log("Chunk pool exhausted (cap=%d); falling back to CRT heap.  "
+                    "Raise CHUNK_POOL_CAPACITY if this warning appears often.",
+                    CHUNK_POOL_CAPACITY);
+        }
+        return new Chunk(u0, v0, u1, v1, level, face);
+    }
+    // Track in-use + high-water.  Monotonic; freeChunk decrements in-use.
+    int inUse = g_chunkPoolInUse.fetch_add(1, std::memory_order_relaxed) + 1;
+    int hw    = g_chunkPoolHighWater.load(std::memory_order_relaxed);
+    while (inUse > hw &&
+           !g_chunkPoolHighWater.compare_exchange_weak(hw, inUse,
+                                                       std::memory_order_relaxed)) {
+        // loop: hw has been updated by the failed CAS
+    }
+    return ::new (static_cast<void*>(c)) Chunk(u0, v0, u1, v1, level, face);
+}
+
+void freeChunk(Chunk* c) {
+    if (!c) return;
+    if (c >= g_chunkSlab && c < g_chunkSlabEnd) {
+        // Slab-owned.  Run destructor (Chunk contains std::vector members
+        // via Mesh; must destroy or leak), then push back onto the freelist.
+        c->~Chunk();
+        {
+            std::lock_guard<std::mutex> lk(g_chunkAllocMutex);
+            g_chunkFreeList.push_back(c);
+        }
+        g_chunkPoolInUse.fetch_sub(1, std::memory_order_relaxed);
+    } else {
+        // Heap fallback path.
+        delete c;
+    }
+}
+
+int chunkPoolInUse()          { return g_chunkPoolInUse.load(std::memory_order_relaxed); }
+int chunkPoolHighWater()      { return g_chunkPoolHighWater.load(std::memory_order_relaxed); }
+int chunkPoolCapacity()       { return CHUNK_POOL_CAPACITY; }
+int chunkHeapFallbackCount()  { return g_chunkHeapFallbackCount.load(std::memory_order_relaxed); }
 
 // ── Sphere projection ───────────────────────────────────────────────────────
 Vec3 cubeToSphere(Face face, float u, float v) {
@@ -353,10 +456,10 @@ bool shouldMerge(Chunk* c, const FrameContext& ctx) {
 void split(Chunk* c) {
     float um = (c->u0 + c->u1) * 0.5f;
     float vm = (c->v0 + c->v1) * 0.5f;
-    c->children[0] = new Chunk{c->u0, c->v0, um, vm, c->level+1, c->face};
-    c->children[1] = new Chunk{um, c->v0, c->u1, vm, c->level+1, c->face};
-    c->children[2] = new Chunk{c->u0, vm, um, c->v1, c->level+1, c->face};
-    c->children[3] = new Chunk{um, vm, c->u1, c->v1, c->level+1, c->face};
+    c->children[0] = allocChunk(c->u0, c->v0, um, vm, c->level+1, c->face);
+    c->children[1] = allocChunk(um, c->v0, c->u1, vm, c->level+1, c->face);
+    c->children[2] = allocChunk(c->u0, vm, um, c->v1, c->level+1, c->face);
+    c->children[3] = allocChunk(um, vm, c->u1, c->v1, c->level+1, c->face);
     for (int i = 0; i < 4; i++) {
         c->children[i]->mesh = generateMesh(c->children[i]);
         uploadMesh(c->children[i]->mesh);
@@ -440,7 +543,7 @@ void processDeferredDeletions(int maxThisFrame) {
     // freeChunkSubtree).
     int const start = static_cast<int>(g_deletionQueue.size()) - n;
     for (int i = static_cast<int>(g_deletionQueue.size()) - 1; i >= start; i--) {
-        delete g_deletionQueue[i];
+        freeChunk(g_deletionQueue[i]);
     }
     g_deletionQueue.resize(start);
     g_frameStats.deletionsThisFrame = n;
@@ -586,7 +689,7 @@ void update(Chunk* c, const FrameContext& ctx) {
 // Create the 6 root chunks (one per cube face) and upload initial meshes
 void initPlanet() {
     for (int i = 0; i < 6; i++) {
-        Chunk* r = new Chunk{-1, -1, 1, 1, 0, (Face)i};
+        Chunk* r = allocChunk(-1, -1, 1, 1, 0, (Face)i);
         r->mesh = generateMesh(r);
         uploadMesh(r->mesh);
         roots.push_back(r);
