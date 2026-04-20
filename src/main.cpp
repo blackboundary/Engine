@@ -235,6 +235,10 @@ int main(int, char**)
     int   peakFreedCount       = 0;
     int   peakDeletionsCount   = 0;  // actual chunk deletes per frame (bounded by MAX_DELETIONS_PER_FRAME)
     int   peakDeletionQueueDep = 0;  // deferred-deletion backlog at end of frame
+    // Wall-clock time spent inside processDeferredDeletions this frame.
+    // Separated from peakUpdateMs in a post-PR#18 diagnostic: the CRT
+    // heap-free cost of bursty delete storms used to hide inside 'rest'.
+    float peakDeletionsMs      = 0.0f;
     float peakUpdVisMs         = 0.0f;  // update() isChunkVisible() sub-phase
     float peakUpdFracMs        = 0.0f;  // update() chunkScreenFraction() sub-phase
     int   peakUpdVisits        = 0;     // update() invocation count
@@ -439,16 +443,23 @@ int main(int, char**)
             uint64_t budgetTicks = static_cast<uint64_t>(budgetMs * 0.001f * SDL_GetPerformanceFrequency());
             ctx.splitDeadline = SDL_GetPerformanceCounter() + budgetTicks;
             updatePlanet(ctx);
-
-            // Drain the deferred-deletion queue with a per-frame cap so a
-            // large merge cascade can't stall the main thread on `delete
-            // Chunk` calls.  freeChunkSubtree releases mesh-pool slots
-            // immediately (so the pool stays available for new splits) and
-            // pushes chunks to g_deletionQueue; this call does the actual
-            // `delete`.  Anything over MAX_DELETIONS_PER_FRAME bleeds off
-            // across subsequent frames.
-            processDeferredDeletions(MAX_DELETIONS_PER_FRAME);
         }
+
+        // Drain the deferred-deletion queue with a per-frame cap so a
+        // large merge cascade can't stall the main thread on `delete
+        // Chunk` calls.  freeChunkSubtree releases mesh-pool slots
+        // immediately (so the pool stays available for new splits) and
+        // pushes chunks to g_deletionQueue; this call does the actual
+        // `delete`.  Anything over MAX_DELETIONS_PER_FRAME bleeds off
+        // across subsequent frames.
+        //
+        // Called OUTSIDE the timeUpdateMs ScopedTimer above so its
+        // wall-clock cost lands in its own g_frameStats.timeDeletionsMs
+        // bucket (populated internally by processDeferredDeletions).
+        // Previously this cost was folded into the 'rest' residual of
+        // update() and invisible; post-PR#18 metrics showed it correlates
+        // with the near-surface stall.
+        processDeferredDeletions(MAX_DELETIONS_PER_FRAME);
 
         // Render
         // Both acquires are timed together as "acquire" so GPU backpressure is
@@ -540,6 +551,7 @@ int main(int, char**)
         if (g_frameStats.freedChunkCount    > peakFreedCount)       peakFreedCount       = g_frameStats.freedChunkCount;
         if (g_frameStats.deletionsThisFrame > peakDeletionsCount)   peakDeletionsCount   = g_frameStats.deletionsThisFrame;
         if (g_frameStats.deletionQueueDepth > peakDeletionQueueDep) peakDeletionQueueDep = g_frameStats.deletionQueueDepth;
+        if (g_frameStats.timeDeletionsMs    > peakDeletionsMs)      peakDeletionsMs      = g_frameStats.timeDeletionsMs;
         if (g_frameStats.updVisMs           > peakUpdVisMs)         peakUpdVisMs         = g_frameStats.updVisMs;
         if (g_frameStats.updFracMs          > peakUpdFracMs)        peakUpdFracMs        = g_frameStats.updFracMs;
         if (g_frameStats.updVisits          > peakUpdVisits)        peakUpdVisits        = g_frameStats.updVisits;
@@ -629,6 +641,11 @@ int main(int, char**)
                     peakMergeMs, peakMergeCount, peakFreedCount,
                     peakDeletionsCount, peakDeletionQueueDep,
                     peakQueueReady, peakQueuePending, peakQueueUploaded);
+            mprintf("  del:     %5.2f ms  (this frame: %d deleted, queue depth %d)   peak %5.2f ms\n",
+                    g_frameStats.timeDeletionsMs,
+                    g_frameStats.deletionsThisFrame,
+                    g_frameStats.deletionQueueDepth,
+                    peakDeletionsMs);
             mprintf("=======================\n");
             if (g_metricsFile) std::fflush(g_metricsFile);
 
@@ -636,6 +653,7 @@ int main(int, char**)
             peakMergeMs = 0.0f;
             peakMergeCount = peakFreedCount = 0;
             peakDeletionsCount = peakDeletionQueueDep = 0;
+            peakDeletionsMs = 0.0f;
             peakUpdVisMs = peakUpdFracMs = 0.0f;
             peakUpdVisits = 0;
             peakUpdReqSplitMs = peakUpdSortMs = 0.0f;

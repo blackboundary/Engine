@@ -416,11 +416,22 @@ void freeChunkSubtree(Chunk* c) {
 }
 
 void processDeferredDeletions(int maxThisFrame) {
+    // Time the whole call (including the no-work early return) so that the
+    // breakdown printout can attribute the cost cleanly.  Previously the
+    // CRT heap-free cost of bursty delete storms landed untracked in the
+    // 'rest' residual of update() because this was called inside the
+    // timeUpdateMs ScopedTimer in main.cpp.  post-PR#18 metrics showed
+    // that residual ('other') correlated with pdel at r=+0.425 and was
+    // 5x higher in windows with pdel >= 16 than in windows with pdel < 16,
+    // so we surface it explicitly here.
+    uint64_t const t0 = SDL_GetPerformanceCounter();
     int n = static_cast<int>(g_deletionQueue.size());
     if (maxThisFrame < n) n = maxThisFrame;
     if (n <= 0) {
         g_frameStats.deletionsThisFrame = 0;
         g_frameStats.deletionQueueDepth = static_cast<int>(g_deletionQueue.size());
+        g_frameStats.timeDeletionsMs += static_cast<float>(
+            (SDL_GetPerformanceCounter() - t0) * 1000.0 / SDL_GetPerformanceFrequency());
         return;
     }
     // Pop from the back so vector shrink is O(1).  Order of deletion is
@@ -434,6 +445,8 @@ void processDeferredDeletions(int maxThisFrame) {
     g_deletionQueue.resize(start);
     g_frameStats.deletionsThisFrame = n;
     g_frameStats.deletionQueueDepth = static_cast<int>(g_deletionQueue.size());
+    g_frameStats.timeDeletionsMs += static_cast<float>(
+        (SDL_GetPerformanceCounter() - t0) * 1000.0 / SDL_GetPerformanceFrequency());
 }
 
 int deferredDeletionQueueSize() {
