@@ -30,11 +30,32 @@
 
 #include <SDL3/SDL.h>
 #include <cstdio>
+#include <cstdarg>
 #include <cstring>
 
 // ── Screen dimensions (mutable, updated on window resize) ───────────────────
 int SCREEN_WIDTH  = 1280;
 int SCREEN_HEIGHT = 720;
+
+// ── Metrics logging ─────────────────────────────────────────────────────────
+// Opened at startup (CWD-relative; truncated each run).  The frame breakdown
+// block is tee'd to both stdout and this file via mprintf() so the data can
+// be retrieved after a session even when stdout is not captured (e.g. when
+// launching the exe from a file-manager double-click on Windows).  Only the
+// breakdown block is tee'd; startup errors and debug hot-key dumps still go
+// to stdout/stderr only, to keep the file parseable.
+static FILE* g_metricsFile = nullptr;
+
+static void mprintf(const char* fmt, ...) {
+    char buf[1024];
+    va_list args;
+    va_start(args, fmt);
+    int n = std::vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    if (n < 0) return;
+    std::fputs(buf, stdout);
+    if (g_metricsFile) std::fputs(buf, g_metricsFile);
+}
 
 // ── Frame timing constants (local to main) ──────────────────────────────────
 const double TARGET_FRAME_TIME    = 1000.0 / TARGET_FPS;  // ms
@@ -100,6 +121,27 @@ int main(int, char**)
     {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
+    }
+
+    // Open the metrics log.  Truncated each run so post-session parsing is
+    // unambiguous; a fresh run produces a fresh file.  Written CWD-relative
+    // so on Windows it lands next to the launched binary.
+    g_metricsFile = std::fopen("metrics.txt", "w");
+    if (!g_metricsFile) {
+        std::fprintf(stderr, "metrics.txt open failed — breakdown will still print to stdout\n");
+    } else {
+        std::fprintf(g_metricsFile,
+                     "# Planet Renderer — frame breakdown log\n"
+                     "# One block every ~500 ms of wall time.\n"
+                     "# Schema:\n"
+                     "#   update  = total LOD traversal (incl. merge time)\n"
+                     "#     vis   = isChunkVisible() sub-phase\n"
+                     "#     frac  = chunkScreenFraction() sub-phase\n"
+                     "#     mrg   = merge() sub-phase\n"
+                     "#     rest  = residual (recursion + sort + decisions + requestSplit)\n"
+                     "#   wall   = full CPU frame (pre-sleep)\n"
+                     "#   peak*  = max observed since last print\n");
+        std::fflush(g_metricsFile);
     }
 
     SDL_Window* window = SDL_CreateWindow("Planet", SCREEN_WIDTH, SCREEN_HEIGHT, SDL_WINDOW_RESIZABLE);
@@ -516,43 +558,44 @@ int main(int, char**)
             float other = g_frameStats.timeWallMs - timed;
             if (other < 0.0f) other = 0.0f;   // can be negative by a few µs due to timer granularity
             float budget = static_cast<float>(TARGET_FRAME_TIME);
-            std::printf("=== Frame Breakdown ===\n");
+            mprintf("=== Frame Breakdown ===\n");
             {
                 float residual = g_frameStats.timeUpdateMs - g_frameStats.updVisMs
                                - g_frameStats.updFracMs    - g_frameStats.timeMergeMs;
                 if (residual < 0.0f) residual = 0.0f;  // timer granularity
-                std::printf("  update:  %5.2f ms  (vis %5.2f  frac %5.2f  mrg %5.2f  rest %5.2f  visits=%d)\n",
-                            g_frameStats.timeUpdateMs,
-                            g_frameStats.updVisMs, g_frameStats.updFracMs,
-                            g_frameStats.timeMergeMs, residual,
-                            g_frameStats.updVisits);
+                mprintf("  update:  %5.2f ms  (vis %5.2f  frac %5.2f  mrg %5.2f  rest %5.2f  visits=%d)\n",
+                        g_frameStats.timeUpdateMs,
+                        g_frameStats.updVisMs, g_frameStats.updFracMs,
+                        g_frameStats.timeMergeMs, residual,
+                        g_frameStats.updVisits);
             }
-            std::printf("  draw:    %5.2f ms  (command recording)\n",           g_frameStats.timeDrawMs);
-            std::printf("  acquire: %5.2f ms  (SDL_AcquireGPU* — GPU backpressure)\n", g_frameStats.timeAcquireMs);
-            std::printf("  submit:  %5.2f ms  (GPU submit)\n",                  g_frameStats.timeSubmitMs);
-            std::printf("  upload:  %5.2f ms  (mesh uploads)\n",                g_frameStats.timeUploadMs);
-            std::printf("  other:   %5.2f ms  (input/player/camera/etc — untimed)\n", other);
-            std::printf("  wall:    %5.2f ms / %.1f ms budget  (full CPU frame, pre-sleep)\n",
-                        g_frameStats.timeWallMs, budget);
-            std::printf("  merge:   %5.2f ms  (merges=%d enqueued=%d deleted=%d queue=%d)\n",
-                        g_frameStats.timeMergeMs,
-                        g_frameStats.mergeCount,
-                        g_frameStats.freedChunkCount,
-                        g_frameStats.deletionsThisFrame,
-                        g_frameStats.deletionQueueDepth);
-            std::printf("  queues:  req=%d  ready=%d  uploaded=%d  (worker snapshot / uploads last frame)\n",
-                        g_frameStats.queuePending,
-                        g_frameStats.queueReady,
-                        g_frameStats.queueUploaded);
-            std::printf("  peak wall %5.2f ms  acq %5.2f ms  upd %5.2f ms  sub %5.2f ms  upl %5.2f ms\n",
-                        peakWallMs, peakAcquireMs, peakUpdateMs, peakSubmitMs, peakUploadMs);
-            std::printf("  peak upd %5.2f ms   vis %5.2f  frac %5.2f  visits=%d\n",
-                        peakUpdateMs, peakUpdVisMs, peakUpdFracMs, peakUpdVisits);
-            std::printf("  peak merge %5.2f ms  merges=%d  enq=%d  del=%d  queue=%d  q.ready=%d  q.pending=%d  q.upl=%d\n",
-                        peakMergeMs, peakMergeCount, peakFreedCount,
-                        peakDeletionsCount, peakDeletionQueueDep,
-                        peakQueueReady, peakQueuePending, peakQueueUploaded);
-            std::printf("=======================\n");
+            mprintf("  draw:    %5.2f ms  (command recording)\n",           g_frameStats.timeDrawMs);
+            mprintf("  acquire: %5.2f ms  (SDL_AcquireGPU* — GPU backpressure)\n", g_frameStats.timeAcquireMs);
+            mprintf("  submit:  %5.2f ms  (GPU submit)\n",                  g_frameStats.timeSubmitMs);
+            mprintf("  upload:  %5.2f ms  (mesh uploads)\n",                g_frameStats.timeUploadMs);
+            mprintf("  other:   %5.2f ms  (input/player/camera/etc — untimed)\n", other);
+            mprintf("  wall:    %5.2f ms / %.1f ms budget  (full CPU frame, pre-sleep)\n",
+                    g_frameStats.timeWallMs, budget);
+            mprintf("  merge:   %5.2f ms  (merges=%d enqueued=%d deleted=%d queue=%d)\n",
+                    g_frameStats.timeMergeMs,
+                    g_frameStats.mergeCount,
+                    g_frameStats.freedChunkCount,
+                    g_frameStats.deletionsThisFrame,
+                    g_frameStats.deletionQueueDepth);
+            mprintf("  queues:  req=%d  ready=%d  uploaded=%d  (worker snapshot / uploads last frame)\n",
+                    g_frameStats.queuePending,
+                    g_frameStats.queueReady,
+                    g_frameStats.queueUploaded);
+            mprintf("  peak wall %5.2f ms  acq %5.2f ms  upd %5.2f ms  sub %5.2f ms  upl %5.2f ms\n",
+                    peakWallMs, peakAcquireMs, peakUpdateMs, peakSubmitMs, peakUploadMs);
+            mprintf("  peak upd %5.2f ms   vis %5.2f  frac %5.2f  visits=%d\n",
+                    peakUpdateMs, peakUpdVisMs, peakUpdFracMs, peakUpdVisits);
+            mprintf("  peak merge %5.2f ms  merges=%d  enq=%d  del=%d  queue=%d  q.ready=%d  q.pending=%d  q.upl=%d\n",
+                    peakMergeMs, peakMergeCount, peakFreedCount,
+                    peakDeletionsCount, peakDeletionQueueDep,
+                    peakQueueReady, peakQueuePending, peakQueueUploaded);
+            mprintf("=======================\n");
+            if (g_metricsFile) std::fflush(g_metricsFile);
 
             peakWallMs = peakAcquireMs = peakUpdateMs = peakSubmitMs = peakUploadMs = 0.0f;
             peakMergeMs = 0.0f;
@@ -681,5 +724,6 @@ int main(int, char**)
     SDL_DestroyGPUDevice(g_gpu.device);
     SDL_DestroyWindow(window);
     SDL_Quit();
+    if (g_metricsFile) { std::fclose(g_metricsFile); g_metricsFile = nullptr; }
     return 0;
 }
