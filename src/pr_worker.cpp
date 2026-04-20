@@ -89,8 +89,13 @@ void requestSplit(Chunk* c) {
     g_requestQueue.push_back({c, c->u0, c->v0, c->u1, c->v1, c->level, c->face});
 }
 
-// Drain result queue, validate parents, batch-upload meshes in one copy pass.
+// Drain result queue, validate parents, batch-upload meshes in one submit.
 // Called after render + frame sleep (when GPU is idle) to avoid contention.
+//
+// Uploads go through the persistent staging ring (see initUploadRing / the
+// g_uploadRing* transfer buffers in pr_mesh.cpp).  Per-frame cost is now a
+// handful of SDL_MapGPUTransferBuffer / Unmap calls plus one SubmitCommandBuffer,
+// instead of 2 × SDL_CreateGPUTransferBuffer + 2 × Release per uploaded chunk.
 void pollSplitResults() {
     g_uploadsThisFrame = 0;
 
@@ -102,6 +107,7 @@ void pollSplitResults() {
     if (results.empty()) return;
 
     std::vector<SplitResult> valid;
+    valid.reserve(results.size());
     for (auto& result : results) {
         auto it = g_validSplitParents.find(result.parent);
         if (it == g_validSplitParents.end()) {
@@ -114,37 +120,75 @@ void pollSplitResults() {
     }
     if (valid.empty()) return;
 
-    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(g_gpu.device);
-    if (!cmd) { std::fprintf(stderr, "pollSplitResults: SDL_AcquireGPUCommandBuffer failed\n"); return; }
-
-    SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(cmd);
-    if (!copyPass) { SDL_CancelGPUCommandBuffer(cmd); return; }
-
-    std::vector<SDL_GPUTransferBuffer*> transfers;
-
+    // Allocate pool slots for every child first.  If any parent's 4-child
+    // allocation fails (pool full), roll back just that parent and skip it;
+    // successful parents continue to upload normally.
+    std::vector<Mesh*> meshesToUpload;
+    std::vector<SplitResult> toAttach;
+    meshesToUpload.reserve(valid.size() * 4);
+    toAttach.reserve(valid.size());
     for (auto& result : valid) {
-        Chunk* c = result.parent;
         bool allOk = true;
         for (int i = 0; i < 4; i++) {
-            c->children[i] = result.children[i];
-            if (!uploadMeshBatched(c->children[i]->mesh, copyPass, transfers)) allOk = false;
+            Mesh& m = result.children[i]->mesh;
+            uint32_t vc = static_cast<uint32_t>(m.vertices.size());
+            uint32_t ic = static_cast<uint32_t>(m.indices.size());
+            if (!g_meshPool.alloc(vc, ic, m.slot)) {
+                allOk = false;
+                for (int j = 0; j < i; j++) freeMeshSlot(result.children[j]->mesh);
+                break;
+            }
         }
         if (!allOk) {
             for (int i = 0; i < 4; i++) {
-                freeMeshSlot(c->children[i]->mesh);
-                delete c->children[i]; c->children[i] = nullptr;
+                delete result.children[i];
+                result.children[i] = nullptr;
             }
-            c->pendingSplit = false;
+            result.parent->pendingSplit = false;
             continue;
         }
-        g_uploadsThisFrame++;
-        c->isLeaf = false;
-        c->pendingSplit = false;
+        for (int i = 0; i < 4; i++) meshesToUpload.push_back(&result.children[i]->mesh);
+        toAttach.push_back(result);
+    }
+    if (toAttach.empty()) return;
+
+    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(g_gpu.device);
+    if (!cmd) {
+        std::fprintf(stderr, "pollSplitResults: SDL_AcquireGPUCommandBuffer failed\n");
+        // Slots + children already allocated — roll back so we don't leak.
+        for (auto& result : toAttach) {
+            for (int i = 0; i < 4; i++) {
+                freeMeshSlot(result.children[i]->mesh);
+                delete result.children[i];
+                result.children[i] = nullptr;
+            }
+            result.parent->pendingSplit = false;
+        }
+        return;
     }
 
-    SDL_EndGPUCopyPass(copyPass);
+    if (!uploadMeshBatchStaged(cmd, meshesToUpload.data(), meshesToUpload.size())) {
+        SDL_CancelGPUCommandBuffer(cmd);
+        for (auto& result : toAttach) {
+            for (int i = 0; i < 4; i++) {
+                freeMeshSlot(result.children[i]->mesh);
+                delete result.children[i];
+                result.children[i] = nullptr;
+            }
+            result.parent->pendingSplit = false;
+        }
+        return;
+    }
+
+    for (auto& result : toAttach) {
+        Chunk* c = result.parent;
+        for (int i = 0; i < 4; i++) c->children[i] = result.children[i];
+        c->isLeaf = false;
+        c->pendingSplit = false;
+        g_uploadsThisFrame++;
+    }
+
     SDL_SubmitGPUCommandBuffer(cmd);
-    for (auto* t : transfers) SDL_ReleaseGPUTransferBuffer(g_gpu.device, t);
 }
 
 WorkerStats workerGetStats() {

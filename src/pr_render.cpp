@@ -47,11 +47,18 @@ bool initRender() {
         std::fprintf(stderr, "Failed to initialize mesh pool\n");
         return false;
     }
+    // Persistent staging ring for batched chunk uploads (pollSplitResults).
+    if (!initUploadRing(g_gpu.device)) {
+        std::fprintf(stderr, "Failed to initialize upload staging ring\n");
+        return false;
+    }
     
     return true;
 }
 
 void destroyRender() {
+    // Release staging ring before tearing the pool down.
+    destroyUploadRing(g_gpu.device);
     // Cleanup mesh pool
     g_meshPool.destroy(g_gpu.device);
 }

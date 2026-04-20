@@ -48,3 +48,11 @@ inline constexpr uint32_t CHUNK_IDX_COUNT  = GRID*GRID*6 + 4*GRID*6;           /
 inline constexpr uint32_t POOL_MAX_CHUNKS   = 4096;        // max number of chunks in the pool at once
 inline constexpr uint32_t POOL_MAX_VERTICES = POOL_MAX_CHUNKS * CHUNK_VERT_COUNT;
 inline constexpr uint32_t POOL_MAX_INDICES  = POOL_MAX_CHUNKS * CHUNK_IDX_COUNT;
+
+// ── Upload staging ring ──────────────────────────────────────────────────────
+// Persistent pair of SDL_GPUTransferBuffers reused every frame for batched
+// mesh uploads in pollSplitResults.  Sized to hold the worst-case per-frame
+// batch; batches larger than this split into multiple sub-batches on the same
+// command buffer.  At MAX_SPLITS_PER_FRAME=16 a single frame can ingest
+// 16*4 = 64 child meshes, so 128 is 2× headroom.
+inline constexpr uint32_t UPLOAD_RING_CHUNKS = 128;
