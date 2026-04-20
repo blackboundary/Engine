@@ -24,10 +24,27 @@
 #include "pr_render.h"
 #include "pr_grid.h"
 #include "pr_config.h"
+#include <algorithm>
+#include <cassert>
 #include <cstring>
 #include <cstdio>
 
 MeshPool g_meshPool;
+
+// ── Persistent upload staging ring ────────────────────────────────────────────
+// Two SDL_GPUTransferBuffers (one for VBO payloads, one for IBO payloads)
+// created once at startup and reused every frame.  pollSplitResults previously
+// allocated + released a fresh pair PER uploaded chunk, which the diagnostic
+// log showed as 2–5 ms `peak upl` spikes during LOD churn (and a correlated
+// `peak sub` spike as the driver drained pending transfer-buffer work inside
+// submit).  With this ring the same frame does O(1) allocations instead of
+// O(chunks).  Ring-style reuse via SDL_MapGPUTransferBuffer(..., /*cycle=*/true)
+// tells SDL3 to rotate its internal backing if the previous copy is still
+// in flight, giving us safe reuse without manual fences.
+static SDL_GPUTransferBuffer* g_uploadRingVbo = nullptr;
+static SDL_GPUTransferBuffer* g_uploadRingIbo = nullptr;
+static uint32_t               g_uploadRingVboBytes = 0;
+static uint32_t               g_uploadRingIboBytes = 0;
 
 // ── MeshPool ──────────────────────────────────────────────────────────────────
 
@@ -442,6 +459,127 @@ bool uploadMeshBatched(Mesh& mesh, SDL_GPUCopyPass* copyPass,
     if (!uploadToPool(mesh, copyPass, transfers)) {
         g_meshPool.free(mesh.slot); mesh.slot = {};
         return false;
+    }
+    return true;
+}
+
+// ── Upload staging ring ───────────────────────────────────────────────────────
+bool initUploadRing(SDL_GPUDevice* dev) {
+    if (g_uploadRingVbo && g_uploadRingIbo) return true;  // already initialised
+
+    g_uploadRingVboBytes = UPLOAD_RING_CHUNKS * CHUNK_VERT_COUNT * sizeof(Vertex);
+    g_uploadRingIboBytes = UPLOAD_RING_CHUNKS * CHUNK_IDX_COUNT  * sizeof(uint32_t);
+
+    SDL_GPUTransferBufferCreateInfo vboTI{};
+    vboTI.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    vboTI.size  = g_uploadRingVboBytes;
+    g_uploadRingVbo = SDL_CreateGPUTransferBuffer(dev, &vboTI);
+
+    SDL_GPUTransferBufferCreateInfo iboTI{};
+    iboTI.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    iboTI.size  = g_uploadRingIboBytes;
+    g_uploadRingIbo = SDL_CreateGPUTransferBuffer(dev, &iboTI);
+
+    if (!g_uploadRingVbo || !g_uploadRingIbo) {
+        std::fprintf(stderr, "initUploadRing: failed to create transfer buffers: %s\n",
+                     SDL_GetError());
+        if (g_uploadRingVbo) { SDL_ReleaseGPUTransferBuffer(dev, g_uploadRingVbo); g_uploadRingVbo = nullptr; }
+        if (g_uploadRingIbo) { SDL_ReleaseGPUTransferBuffer(dev, g_uploadRingIbo); g_uploadRingIbo = nullptr; }
+        g_uploadRingVboBytes = g_uploadRingIboBytes = 0;
+        return false;
+    }
+    std::printf("UploadRing: %.1f MB VBO TB + %.1f MB IBO TB (cap %u chunks)\n",
+                g_uploadRingVboBytes / (1024.0f * 1024.0f),
+                g_uploadRingIboBytes / (1024.0f * 1024.0f),
+                UPLOAD_RING_CHUNKS);
+    return true;
+}
+
+void destroyUploadRing(SDL_GPUDevice* dev) {
+    if (g_uploadRingVbo) { SDL_ReleaseGPUTransferBuffer(dev, g_uploadRingVbo); g_uploadRingVbo = nullptr; }
+    if (g_uploadRingIbo) { SDL_ReleaseGPUTransferBuffer(dev, g_uploadRingIbo); g_uploadRingIbo = nullptr; }
+    g_uploadRingVboBytes = g_uploadRingIboBytes = 0;
+}
+
+// Stage + copy a single sub-batch (at most UPLOAD_RING_CHUNKS meshes) via
+// the persistent transfer buffers.  Begins + ends its own copy pass on `cmd`.
+// Map uses cycle=true so SDL3 rotates the backing if the previous upload is
+// still in flight; this is the standard streaming pattern for persistent TBs.
+static bool stageUploadSubBatch(SDL_GPUCommandBuffer* cmd,
+                                Mesh* const* meshes, size_t count) {
+    assert(count <= UPLOAD_RING_CHUNKS);
+    if (count == 0) return true;
+
+    void* vboM = SDL_MapGPUTransferBuffer(g_gpu.device, g_uploadRingVbo, /*cycle=*/true);
+    void* iboM = SDL_MapGPUTransferBuffer(g_gpu.device, g_uploadRingIbo, /*cycle=*/true);
+    if (!vboM || !iboM) {
+        std::fprintf(stderr, "stageUploadSubBatch: map failed: %s\n", SDL_GetError());
+        if (vboM) SDL_UnmapGPUTransferBuffer(g_gpu.device, g_uploadRingVbo);
+        if (iboM) SDL_UnmapGPUTransferBuffer(g_gpu.device, g_uploadRingIbo);
+        return false;
+    }
+
+    constexpr uint32_t vboStride = CHUNK_VERT_COUNT * sizeof(Vertex);
+    constexpr uint32_t iboStride = CHUNK_IDX_COUNT  * sizeof(uint32_t);
+    auto* vboBase = reinterpret_cast<uint8_t*>(vboM);
+    auto* iboBase = reinterpret_cast<uint8_t*>(iboM);
+
+    for (size_t i = 0; i < count; i++) {
+        const Mesh& m = *meshes[i];
+        // Ring is sized for chunk-shaped meshes only.  Non-chunk meshes go
+        // through the legacy uploadMesh path.
+        assert(m.slot.valid);
+        assert(m.slot.vertexCount == CHUNK_VERT_COUNT);
+        assert(m.slot.indexCount  == CHUNK_IDX_COUNT);
+        assert(m.vertices.size() == CHUNK_VERT_COUNT);
+        assert(m.indices.size()  == CHUNK_IDX_COUNT);
+        std::memcpy(vboBase + i * vboStride, m.vertices.data(), vboStride);
+        std::memcpy(iboBase + i * iboStride, m.indices.data(),  iboStride);
+    }
+    SDL_UnmapGPUTransferBuffer(g_gpu.device, g_uploadRingVbo);
+    SDL_UnmapGPUTransferBuffer(g_gpu.device, g_uploadRingIbo);
+
+    SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd);
+    if (!cp) {
+        std::fprintf(stderr, "stageUploadSubBatch: BeginGPUCopyPass failed: %s\n",
+                     SDL_GetError());
+        return false;
+    }
+    for (size_t i = 0; i < count; i++) {
+        const MeshSlot& s = meshes[i]->slot;
+
+        SDL_GPUTransferBufferLocation vSrc{};
+        vSrc.transfer_buffer = g_uploadRingVbo;
+        vSrc.offset = static_cast<uint32_t>(i) * vboStride;
+        SDL_GPUBufferRegion vDst{};
+        vDst.buffer = g_meshPool.vbo;
+        vDst.offset = s.vertexOffset * sizeof(Vertex);
+        vDst.size   = vboStride;
+        SDL_UploadToGPUBuffer(cp, &vSrc, &vDst, /*cycle=*/false);
+
+        SDL_GPUTransferBufferLocation iSrc{};
+        iSrc.transfer_buffer = g_uploadRingIbo;
+        iSrc.offset = static_cast<uint32_t>(i) * iboStride;
+        SDL_GPUBufferRegion iDst{};
+        iDst.buffer = g_meshPool.ibo;
+        iDst.offset = s.indexOffset * sizeof(uint32_t);
+        iDst.size   = iboStride;
+        SDL_UploadToGPUBuffer(cp, &iSrc, &iDst, /*cycle=*/false);
+    }
+    SDL_EndGPUCopyPass(cp);
+    return true;
+}
+
+bool uploadMeshBatchStaged(SDL_GPUCommandBuffer* cmd,
+                           Mesh* const* meshes, size_t count) {
+    if (count == 0) return true;
+    if (!g_uploadRingVbo || !g_uploadRingIbo) {
+        std::fprintf(stderr, "uploadMeshBatchStaged: upload ring not initialised\n");
+        return false;
+    }
+    for (size_t off = 0; off < count; off += UPLOAD_RING_CHUNKS) {
+        size_t n = std::min<size_t>(count - off, UPLOAD_RING_CHUNKS);
+        if (!stageUploadSubBatch(cmd, meshes + off, n)) return false;
     }
     return true;
 }
