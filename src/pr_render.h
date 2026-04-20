@@ -86,6 +86,15 @@ struct FrameStats {
     int   deletionsThisFrame = 0;    // chunks actually deleted this frame
     int   deletionQueueDepth = 0;    // chunks still queued for deletion at end of frame
 
+    // LOD update() sub-phase breakdown — wired inside pr_chunk.cpp
+    // update().  Accumulated across all recursive calls this frame;
+    // timeUpdateMs covers the same window, so (timeUpdateMs - updVisMs -
+    // updFracMs - timeMergeMs) is the residual: recursion + sorting + AABB
+    // cache + decision branches + requestSplit.
+    float updVisMs          = 0.0f;  // time in isChunkVisible() (SAT + near-guard + horizon)
+    float updFracMs         = 0.0f;  // time in chunkScreenFraction() (math + altitude boost)
+    int   updVisits         = 0;     // number of update() invocations (live chunk count)
+
     // Worker-queue snapshot (filled in from workerGetStats() near end of frame).
     int   queuePending      = 0;     // request queue size (worker input)
     int   queueReady        = 0;     // result queue size (awaiting upload)
@@ -102,6 +111,8 @@ struct FrameStats {
         timeMergeMs = 0.0f;
         mergeCount = freedChunkCount = 0;
         deletionsThisFrame = deletionQueueDepth = 0;
+        updVisMs = updFracMs = 0.0f;
+        updVisits = 0;
         queuePending = queueReady = queueUploaded = 0;
     }
 };
