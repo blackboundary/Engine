@@ -362,11 +362,7 @@ int main(int, char**)
 
         SDL_GPUColorTargetInfo colorTarget{};
         colorTarget.texture = swap;
-        // Deep-space black — the sky pass (drawSky) paints atmosphere on top
-        // of any pixel that keeps the cleared far-plane depth.  Pixels not
-        // covered by the atmosphere (e.g. camera facing away from the planet
-        // in space) remain black, representing empty space.
-        colorTarget.clear_color = {0.0f, 0.0f, 0.0f, 1.0f};
+        colorTarget.clear_color = {0.02f, 0.04f, 0.08f, 1.0f};
         colorTarget.load_op = SDL_GPU_LOADOP_CLEAR;
         colorTarget.store_op = SDL_GPU_STOREOP_STORE;
 
@@ -384,14 +380,8 @@ int main(int, char**)
         {
             ScopedTimer _t(&g_frameStats.timeDrawMs);
             float aspect = static_cast<float>(SCREEN_WIDTH) / static_cast<float>(SCREEN_HEIGHT);
-            // Push the per-frame atmosphere UBO once; both terrain and sky
-            // fragment shaders read it at set=3 binding=0.
-            pushAtmosphereUBO(cmd, ctx);
             drawPlanet(pass, cmd, aspect, ctx);
             drawPlayer(pass, cmd, aspect, ctx);
-            // Full-screen sky pass runs last so it fills any pixels the
-            // terrain didn't cover (depth compare GREATER_OR_EQUAL with z=0).
-            drawSky(pass, cmd, aspect, ctx);
         }
 
         SDL_EndGPURenderPass(pass);
