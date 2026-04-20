@@ -172,11 +172,20 @@ int main(int, char**)
     //   previous frame's GPU work to complete before it can queue the next
     //   one — while `peak acq-swap` stayed tiny (<0.1 ms), proving the stall
     //   is at submit-fence time, not at swapchain acquire.
-    //   G2 bumps this back to 2 so the GPU can work on frame N-1 while the
-    //   CPU records frame N, eliminating the submit-fence stall.  At the
-    //   game's ~1 ms steady-state frame time this adds ~1 ms of input
-    //   latency; at 60 Hz display refresh the monitor-side vblank latency
-    //   dominates this tradeoff anyway.
+    //   G2 (PR #24) bumped this to 2 so the GPU could work on frame N-1
+    //   while the CPU records frame N, eliminating the submit-fence stall.
+    //   That fix worked for its target (peak sub max 4.36 → 1.57 ms) but
+    //   PR #25 metrics revealed a catastrophic regression in `peak acq`
+    //   (0.30 → 134.68 ms max) and `peak other` (~0.5 → 65.97 ms max),
+    //   consistent with frames-in-flight=2 either exhausting the command
+    //   buffer pool or moving the back-pressure from submit-fence onto
+    //   SDL_AcquireGPU* calls themselves.
+    //   REVERT (this branch): flip back to 1 to A/B test whether G2 is
+    //   the cause of the 134 ms acquire stall.  Expectation: if the acquire
+    //   stall disappears, G2 caused it and the real fix has to keep
+    //   frames-in-flight at 1 while solving submit-fence differently
+    //   (e.g. smaller draw lists, cmd-buffer reuse, or present-mode tuning).
+    //   Diagnostic-only; if the regression is unrelated, we ship G2 back.
     if (SDL_WindowSupportsGPUPresentMode(g_gpu.device, window, SDL_GPU_PRESENTMODE_MAILBOX)) {
         if (!SDL_SetGPUSwapchainParameters(g_gpu.device, window,
                                            SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
@@ -185,8 +194,8 @@ int main(int, char**)
                          SDL_GetError());
         }
     }
-    if (!SDL_SetGPUAllowedFramesInFlight(g_gpu.device, 2)) {
-        std::fprintf(stderr, "SDL_SetGPUAllowedFramesInFlight(2) failed: %s — using default\n",
+    if (!SDL_SetGPUAllowedFramesInFlight(g_gpu.device, 1)) {
+        std::fprintf(stderr, "SDL_SetGPUAllowedFramesInFlight(1) failed: %s — using default\n",
                      SDL_GetError());
     }
 
