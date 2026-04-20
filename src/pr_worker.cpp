@@ -118,6 +118,21 @@ void requestSplit(Chunk* c) {
 // instead of 2 × SDL_CreateGPUTransferBuffer + 2 × Release per uploaded chunk.
 void pollSplitResults() {
     g_uploadsThisFrame = 0;
+    // Reset the upload sub-phase timers + counters here (not in
+    // FrameStats::resetFrameCounters) because this function runs AFTER the
+    // frame-cap sleep and peak-tracking/printout for the current frame; the
+    // peaks + breakdown line read last frame's values.  If we zeroed these
+    // in resetFrameCounters at the top of the frame, the breakdown would
+    // always see zero (fields are written here in the same frame AFTER the
+    // print site).  Same invariant timeUploadMs already relies on — it is
+    // also not reset in resetFrameCounters.
+    g_frameStats.timeUplAcqMs     = 0.0f;
+    g_frameStats.timeUplAllocMs   = 0.0f;
+    g_frameStats.timeUplStageMs   = 0.0f;
+    g_frameStats.timeUplSubmitMs  = 0.0f;
+    g_frameStats.uploadParentCount = 0;
+    g_frameStats.uploadChildCount  = 0;
+    g_frameStats.uploadBytes       = 0;
 
     // Cap the number of parent results drained per frame.  Previously this
     // code did results.swap(g_resultQueue) and processed the entire backlog
@@ -165,10 +180,22 @@ void pollSplitResults() {
     // Allocate pool slots for every child first.  If any parent's 4-child
     // allocation fails (pool full), roll back just that parent and skip it;
     // successful parents continue to upload normally.
+    //
+    // The four SDL-touching upload phases (slot alloc, cmd-buffer acquire,
+    // staging, submit) are individually timed into g_frameStats so the
+    // `upload: …` breakdown line in main.cpp can attribute spikes to a
+    // specific phase instead of aggregating into timeUploadMs.
+    double const qpcFreq = static_cast<double>(SDL_GetPerformanceFrequency());
+    auto qpcMs = [qpcFreq](uint64_t dt) {
+        return static_cast<float>(static_cast<double>(dt) * 1000.0 / qpcFreq);
+    };
+
     std::vector<Mesh*> meshesToUpload;
     std::vector<SplitResult> toAttach;
+    uint32_t batchBytes = 0;
     meshesToUpload.reserve(valid.size() * 4);
     toAttach.reserve(valid.size());
+    uint64_t const tAllocStart = SDL_GetPerformanceCounter();
     for (auto& result : valid) {
         bool allOk = true;
         for (int i = 0; i < 4; i++) {
@@ -190,12 +217,26 @@ void pollSplitResults() {
             result.parent->pendingSplitGen = 0;
             continue;
         }
-        for (int i = 0; i < 4; i++) meshesToUpload.push_back(&result.children[i]->mesh);
+        for (int i = 0; i < 4; i++) {
+            Mesh& m = result.children[i]->mesh;
+            meshesToUpload.push_back(&m);
+            // Bytes staged per child = vertex bytes + index bytes.  Matches
+            // what uploadMeshBatchStaged memcpys into the ring + uploads to
+            // the pool (CHUNK_VERT_COUNT * sizeof(Vertex) + CHUNK_IDX_COUNT
+            // * sizeof(uint32_t) for chunk-shaped meshes).
+            batchBytes += static_cast<uint32_t>(m.vertices.size() * sizeof(m.vertices[0]));
+            batchBytes += static_cast<uint32_t>(m.indices.size()  * sizeof(m.indices[0]));
+        }
         toAttach.push_back(result);
     }
+    uint64_t const tAllocEnd = SDL_GetPerformanceCounter();
+    g_frameStats.timeUplAllocMs = qpcMs(tAllocEnd - tAllocStart);
     if (toAttach.empty()) return;
 
+    uint64_t const tAcqStart = SDL_GetPerformanceCounter();
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(g_gpu.device);
+    uint64_t const tAcqEnd = SDL_GetPerformanceCounter();
+    g_frameStats.timeUplAcqMs = qpcMs(tAcqEnd - tAcqStart);
     if (!cmd) {
         std::fprintf(stderr, "pollSplitResults: SDL_AcquireGPUCommandBuffer failed\n");
         // Slots + children already allocated — roll back so we don't leak.
@@ -211,7 +252,11 @@ void pollSplitResults() {
         return;
     }
 
-    if (!uploadMeshBatchStaged(cmd, meshesToUpload.data(), meshesToUpload.size())) {
+    uint64_t const tStageStart = SDL_GetPerformanceCounter();
+    bool const stageOk = uploadMeshBatchStaged(cmd, meshesToUpload.data(), meshesToUpload.size());
+    uint64_t const tStageEnd = SDL_GetPerformanceCounter();
+    g_frameStats.timeUplStageMs = qpcMs(tStageEnd - tStageStart);
+    if (!stageOk) {
         SDL_CancelGPUCommandBuffer(cmd);
         for (auto& result : toAttach) {
             for (int i = 0; i < 4; i++) {
@@ -234,7 +279,14 @@ void pollSplitResults() {
         g_uploadsThisFrame++;
     }
 
+    uint64_t const tSubmitStart = SDL_GetPerformanceCounter();
     SDL_SubmitGPUCommandBuffer(cmd);
+    uint64_t const tSubmitEnd = SDL_GetPerformanceCounter();
+    g_frameStats.timeUplSubmitMs = qpcMs(tSubmitEnd - tSubmitStart);
+
+    g_frameStats.uploadParentCount = static_cast<int>(toAttach.size());
+    g_frameStats.uploadChildCount  = static_cast<int>(meshesToUpload.size());
+    g_frameStats.uploadBytes       = batchBytes;
 }
 
 WorkerStats workerGetStats() {

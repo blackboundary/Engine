@@ -74,6 +74,32 @@ struct FrameStats {
     float timeAcquireMs = 0.0f;   // SDL_AcquireGPU* wait (GPU backpressure)
     float timeWallMs    = 0.0f;   // full CPU wall-clock time for the frame
 
+    // Acquire sub-phases — timeAcquireMs = timeAcqCmdMs + timeAcqSwapMs.
+    // Splits "GPU backpressure" into (a) command-buffer acquire, which
+    // rarely blocks, and (b) swapchain acquire, which does block on MAILBOX
+    // when the GPU hasn't released a back buffer yet.
+    float timeAcqCmdMs   = 0.0f;
+    float timeAcqSwapMs  = 0.0f;
+
+    // Upload sub-phases — timeUploadMs covers all of pollSplitResults; these
+    // break it into the four SDL-facing calls so spikes can be attributed:
+    //   uplAcq     : SDL_AcquireGPUCommandBuffer for the upload cmd buffer
+    //   uplAlloc   : per-child g_meshPool.alloc loop (can contend on mutex)
+    //   uplStage   : uploadMeshBatchStaged (map + memcpy + SDL_UploadToGPUBuffer)
+    //   uplSubmit  : SDL_SubmitGPUCommandBuffer for the upload cmd buffer
+    float timeUplAcqMs    = 0.0f;
+    float timeUplAllocMs  = 0.0f;
+    float timeUplStageMs  = 0.0f;
+    float timeUplSubmitMs = 0.0f;
+
+    // Upload counters — number of meshes and bytes moved through the
+    // staging ring this frame.  A spike in peak upl correlated with high
+    // byte counts points at driver-side copy throughput; correlated with
+    // low counts points at an SDL/driver stall (fence wait, heap wait, etc.).
+    int   uploadParentCount = 0;   // number of parent meshes uploaded
+    int   uploadChildCount  = 0;   // number of child meshes uploaded (= 4 * parents)
+    uint32_t uploadBytes     = 0;   // total bytes staged (vertex + index)
+
     // Accumulating this-frame counters — merge() / freeChunkSubtree() add
     // to these from pr_chunk.cpp.  Zeroed at top of each frame, not inside
     // reset() (reset() is called before timers that must survive into the
@@ -133,6 +159,15 @@ struct FrameStats {
         updReqSplitMs = updSortMs = 0.0f;
         updReqSplitCount = 0;
         queuePending = queueReady = queueUploaded = 0;
+        timeAcqCmdMs = timeAcqSwapMs = 0.0f;
+        // Upload sub-phase fields (timeUplAcqMs / …StageMs / …SubmitMs /
+        // uploadParentCount / uploadChildCount / uploadBytes) are NOT reset
+        // here: pollSplitResults runs AFTER the peak-tracking + breakdown
+        // printout for this frame, so the current-frame breakdown reads
+        // values set by the *previous* frame's pollSplitResults (same
+        // convention as timeUploadMs).  Zeroing those fields is done at
+        // the top of pollSplitResults itself, which correctly covers both
+        // the 'did real work' and 'early-return' paths.
     }
 };
 extern FrameStats g_frameStats;
