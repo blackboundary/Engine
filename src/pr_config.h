@@ -38,6 +38,13 @@ inline constexpr int   MAX_SPLITS_PER_FRAME = 16;        // max background split
 // workers produce results faster than the main thread can upload (observed
 // during rapid descent into high-LOD near-surface flight).
 inline constexpr int   MAX_UPLOADS_PER_FRAME = 8;        // cap on parent meshes uploaded per frame
+// Cap on number of Chunk* `delete` calls processed per frame from the
+// deferred-deletion queue.  merge() / freeChunkSubtree() enqueue chunks
+// (releasing their mesh-pool slots immediately so the pool stays available)
+// and processDeferredDeletions(MAX_DELETIONS_PER_FRAME) actually deletes
+// them across subsequent frames.  Bounds peak merge-cascade cost during
+// rapid LOD churn (mouse-look near surface at top LOD).
+inline constexpr int   MAX_DELETIONS_PER_FRAME = 32;     // cap on chunk deletes per frame
 inline constexpr int   NUM_MESH_WORKERS     = 8;         // background mesh gen threads
 inline constexpr float SUN_ORBIT_SPEED      = 0.6f;
 inline constexpr float CAMERA_SPEED        = 100.0f;  

@@ -31,6 +31,7 @@
 #include <SDL3/SDL.h>
 #include <cassert>
 #include <algorithm>
+#include <vector>
 
 extern Vec3 planetCenter;
 
@@ -368,6 +369,17 @@ static void releaseMeshBuffers(Chunk* c) {
     freeMeshSlot(c->mesh);
 }
 
+// Deferred-deletion queue.  Main-thread only — no synchronisation needed.
+// merge() / freeChunkSubtree() walk the subtree to release mesh-pool slots
+// (so the pool stays available for new splits) and cancel pending split
+// requests (so workers don't write into doomed chunks), then push the
+// chunk pointers here.  processDeferredDeletions(N) pops up to N chunks and
+// `delete`s them, capping per-frame allocator work regardless of cascade
+// depth.  At top LOD with rapid mouse-look the cascade can be 40+ chunks
+// per frame; deleting them inline produced the 3 ms peak-merge spikes
+// observed in the post-PR#14 trace.
+static std::vector<Chunk*> g_deletionQueue;
+
 void freeChunkSubtree(Chunk* c) {
     if (!c) return;
     if (c->pendingSplit) {
@@ -381,10 +393,36 @@ void freeChunkSubtree(Chunk* c) {
     if (!c->isLeaf)
         for (int i = 0; i < 4; i++) { freeChunkSubtree(c->children[i]); c->children[i] = nullptr; }
     releaseMeshBuffers(c);
-    // Count every Chunk deletion that flows through a merge / subtree free
-    // so the frame breakdown can show cascade depth at high LOD.
+    // Count every Chunk that flows through a merge / subtree free.  Reads
+    // as "queued for deferred deletion this frame" — actual delete happens
+    // in processDeferredDeletions, possibly across subsequent frames.
     g_frameStats.freedChunkCount++;
-    delete c;
+    g_deletionQueue.push_back(c);
+}
+
+void processDeferredDeletions(int maxThisFrame) {
+    int n = static_cast<int>(g_deletionQueue.size());
+    if (maxThisFrame < n) n = maxThisFrame;
+    if (n <= 0) {
+        g_frameStats.deletionsThisFrame = 0;
+        g_frameStats.deletionQueueDepth = static_cast<int>(g_deletionQueue.size());
+        return;
+    }
+    // Pop from the back so vector shrink is O(1).  Order of deletion is
+    // irrelevant — chunks have no inter-pointers at this stage (mesh slots
+    // already returned, children pointers cleared by the recursive walk in
+    // freeChunkSubtree).
+    int const start = static_cast<int>(g_deletionQueue.size()) - n;
+    for (int i = static_cast<int>(g_deletionQueue.size()) - 1; i >= start; i--) {
+        delete g_deletionQueue[i];
+    }
+    g_deletionQueue.resize(start);
+    g_frameStats.deletionsThisFrame = n;
+    g_frameStats.deletionQueueDepth = static_cast<int>(g_deletionQueue.size());
+}
+
+int deferredDeletionQueueSize() {
+    return static_cast<int>(g_deletionQueue.size());
 }
 
 // Merge: cancel pending background splits, release GPU buffers, free subtree.

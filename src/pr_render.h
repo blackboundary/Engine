@@ -80,7 +80,11 @@ struct FrameStats {
     // next frame for LOD-budget calculation).
     float timeMergeMs       = 0.0f;  // sum of all merge() calls this frame
     int   mergeCount        = 0;     // number of merge() invocations this frame
-    int   freedChunkCount   = 0;     // total Chunk deletions via freeChunkSubtree
+    int   freedChunkCount   = 0;     // total chunks pushed to deferred-deletion queue this frame
+
+    // Deferred-deletion stats (filled in by processDeferredDeletions).
+    int   deletionsThisFrame = 0;    // chunks actually deleted this frame
+    int   deletionQueueDepth = 0;    // chunks still queued for deletion at end of frame
 
     // Worker-queue snapshot (filled in from workerGetStats() near end of frame).
     int   queuePending      = 0;     // request queue size (worker input)
@@ -97,6 +101,7 @@ struct FrameStats {
     void resetFrameCounters() {
         timeMergeMs = 0.0f;
         mergeCount = freedChunkCount = 0;
+        deletionsThisFrame = deletionQueueDepth = 0;
         queuePending = queueReady = queueUploaded = 0;
     }
 };

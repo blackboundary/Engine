@@ -187,12 +187,14 @@ int main(int, char**)
     float peakUpdateMs  = 0.0f;
     float peakSubmitMs  = 0.0f;
     float peakUploadMs  = 0.0f;
-    float peakMergeMs       = 0.0f;
-    int   peakMergeCount    = 0;
-    int   peakFreedCount    = 0;
-    int   peakQueuePending  = 0;
-    int   peakQueueReady    = 0;
-    int   peakQueueUploaded = 0;
+    float peakMergeMs          = 0.0f;
+    int   peakMergeCount       = 0;
+    int   peakFreedCount       = 0;
+    int   peakDeletionsCount   = 0;  // actual chunk deletes per frame (bounded by MAX_DELETIONS_PER_FRAME)
+    int   peakDeletionQueueDep = 0;  // deferred-deletion backlog at end of frame
+    int   peakQueuePending     = 0;
+    int   peakQueueReady       = 0;
+    int   peakQueueUploaded    = 0;
 
     // ── Benchmark state ───────────────────────────────────────────────────────
     enum class BenchState { Idle, Waiting, Sampling, Done };
@@ -387,6 +389,15 @@ int main(int, char**)
             uint64_t budgetTicks = static_cast<uint64_t>(budgetMs * 0.001f * SDL_GetPerformanceFrequency());
             ctx.splitDeadline = SDL_GetPerformanceCounter() + budgetTicks;
             updatePlanet(ctx);
+
+            // Drain the deferred-deletion queue with a per-frame cap so a
+            // large merge cascade can't stall the main thread on `delete
+            // Chunk` calls.  freeChunkSubtree releases mesh-pool slots
+            // immediately (so the pool stays available for new splits) and
+            // pushes chunks to g_deletionQueue; this call does the actual
+            // `delete`.  Anything over MAX_DELETIONS_PER_FRAME bleeds off
+            // across subsequent frames.
+            processDeferredDeletions(MAX_DELETIONS_PER_FRAME);
         }
 
         // Render
@@ -474,12 +485,14 @@ int main(int, char**)
             g_frameStats.queueReady    = ws.readyResults;
             g_frameStats.queueUploaded = ws.uploadsThisFrame;
         }
-        if (g_frameStats.timeMergeMs     > peakMergeMs)       peakMergeMs       = g_frameStats.timeMergeMs;
-        if (g_frameStats.mergeCount      > peakMergeCount)    peakMergeCount    = g_frameStats.mergeCount;
-        if (g_frameStats.freedChunkCount > peakFreedCount)    peakFreedCount    = g_frameStats.freedChunkCount;
-        if (g_frameStats.queuePending    > peakQueuePending)  peakQueuePending  = g_frameStats.queuePending;
-        if (g_frameStats.queueReady      > peakQueueReady)    peakQueueReady    = g_frameStats.queueReady;
-        if (g_frameStats.queueUploaded   > peakQueueUploaded) peakQueueUploaded = g_frameStats.queueUploaded;
+        if (g_frameStats.timeMergeMs        > peakMergeMs)          peakMergeMs          = g_frameStats.timeMergeMs;
+        if (g_frameStats.mergeCount         > peakMergeCount)       peakMergeCount       = g_frameStats.mergeCount;
+        if (g_frameStats.freedChunkCount    > peakFreedCount)       peakFreedCount       = g_frameStats.freedChunkCount;
+        if (g_frameStats.deletionsThisFrame > peakDeletionsCount)   peakDeletionsCount   = g_frameStats.deletionsThisFrame;
+        if (g_frameStats.deletionQueueDepth > peakDeletionQueueDep) peakDeletionQueueDep = g_frameStats.deletionQueueDepth;
+        if (g_frameStats.queuePending       > peakQueuePending)     peakQueuePending     = g_frameStats.queuePending;
+        if (g_frameStats.queueReady         > peakQueueReady)       peakQueueReady       = g_frameStats.queueReady;
+        if (g_frameStats.queueUploaded      > peakQueueUploaded)    peakQueueUploaded    = g_frameStats.queueUploaded;
 
         // Title bar stats + frame breakdown
         titleFrames++;
@@ -506,24 +519,28 @@ int main(int, char**)
             std::printf("  other:   %5.2f ms  (input/player/camera/etc — untimed)\n", other);
             std::printf("  wall:    %5.2f ms / %.1f ms budget  (full CPU frame, pre-sleep)\n",
                         g_frameStats.timeWallMs, budget);
-            std::printf("  merge:   %5.2f ms  (merges=%d freedChunks=%d)\n",
+            std::printf("  merge:   %5.2f ms  (merges=%d enqueued=%d deleted=%d queue=%d)\n",
                         g_frameStats.timeMergeMs,
                         g_frameStats.mergeCount,
-                        g_frameStats.freedChunkCount);
+                        g_frameStats.freedChunkCount,
+                        g_frameStats.deletionsThisFrame,
+                        g_frameStats.deletionQueueDepth);
             std::printf("  queues:  req=%d  ready=%d  uploaded=%d  (worker snapshot / uploads last frame)\n",
                         g_frameStats.queuePending,
                         g_frameStats.queueReady,
                         g_frameStats.queueUploaded);
             std::printf("  peak wall %5.2f ms  acq %5.2f ms  upd %5.2f ms  sub %5.2f ms  upl %5.2f ms\n",
                         peakWallMs, peakAcquireMs, peakUpdateMs, peakSubmitMs, peakUploadMs);
-            std::printf("  peak merge %5.2f ms  merges=%d  freed=%d  q.ready=%d  q.pending=%d  q.upl=%d\n",
+            std::printf("  peak merge %5.2f ms  merges=%d  enq=%d  del=%d  queue=%d  q.ready=%d  q.pending=%d  q.upl=%d\n",
                         peakMergeMs, peakMergeCount, peakFreedCount,
+                        peakDeletionsCount, peakDeletionQueueDep,
                         peakQueueReady, peakQueuePending, peakQueueUploaded);
             std::printf("=======================\n");
 
             peakWallMs = peakAcquireMs = peakUpdateMs = peakSubmitMs = peakUploadMs = 0.0f;
             peakMergeMs = 0.0f;
             peakMergeCount = peakFreedCount = 0;
+            peakDeletionsCount = peakDeletionQueueDep = 0;
             peakQueuePending = peakQueueReady = peakQueueUploaded = 0;
 
             // LOD convergence state
