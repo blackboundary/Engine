@@ -73,3 +73,11 @@ void startMeshWorker();     // launch NUM_MESH_WORKERS threads
 void stopMeshWorker();      // signal stop + join all threads
 void requestSplit(Chunk* c);// enqueue a background split for chunk c
 void pollSplitResults();    // called after render — batch upload completed meshes
+
+// Shutdown helper: frees every child chunk still sitting in g_resultQueue.
+// Workers may have produced SplitResults after the last pollSplitResults call
+// (or while the MAX_UPLOADS_PER_FRAME cap left a backlog); their 4 children
+// own heap-allocated vertex/index vectors via Mesh.  Must be called AFTER
+// stopMeshWorker() (so no new pushes can race) and BEFORE destroyChunkAllocator()
+// (so freeChunk can run the Chunk destructors via the slab free path).
+void drainResultQueue();

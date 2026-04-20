@@ -133,4 +133,8 @@ int  deferredDeletionQueueSize();      // current size of the deletion queue (fo
 
 // Planet lifecycle
 void initPlanet();                     // create 6 root face chunks
+void destroyPlanet();                  // recursively free the 6 roots and their subtrees
+                                       // (enqueues chunks into g_deletionQueue; caller must
+                                       // then call processDeferredDeletions(INT_MAX) before
+                                       // destroyChunkAllocator to actually run ~Chunk()).
 void updatePlanet(const FrameContext& ctx);  // adaptive LOD update across all roots

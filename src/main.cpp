@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
+#include <climits>
 
 // ── Screen dimensions (mutable, updated on window resize) ───────────────────
 int SCREEN_WIDTH  = 1280;
@@ -784,8 +785,27 @@ int main(int, char**)
     }
 
     stopMeshWorker();
-    // Slab is static storage so this is bookkeeping-only; must run AFTER
-    // stopMeshWorker() to guarantee no worker is still in allocChunk().
+    // Shutdown sequence — order is load-bearing.  Each step destroys a
+    // distinct set of Chunks and releases their embedded Mesh std::vector
+    // heap buffers.  Leak-checker-clean; omitting any step causes the
+    // leak class flagged by the F1 audit (~Chunk never runs -> vectors leak).
+    //
+    //   1. drainResultQueue  — workers may have pushed SplitResults after
+    //                          the last pollSplitResults (or the MAX_UPLOADS
+    //                          cap left a backlog); each holds 4 children
+    //                          with populated vertex/index vectors.
+    //   2. destroyPlanet     — freeChunkSubtree the 6 roots: releases mesh
+    //                          pool slots and enqueues every live chunk
+    //                          into g_deletionQueue.
+    //   3. processDeferredDeletions(INT_MAX) — actually run ~Chunk() for
+    //                          every enqueued chunk (plus any backlog from
+    //                          the final gameplay frame).
+    //   4. destroyChunkAllocator — slab is static storage, so this is now
+    //                          pure bookkeeping.  Must be last so freeChunk
+    //                          in steps 1–3 still sees a live slab.
+    drainResultQueue();
+    destroyPlanet();
+    processDeferredDeletions(INT_MAX);
     destroyChunkAllocator();
     destroyRender();
     if (g_gpu.depthTexture) SDL_ReleaseGPUTexture(g_gpu.device, g_gpu.depthTexture);
