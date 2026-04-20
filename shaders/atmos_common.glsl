@@ -20,12 +20,21 @@ const float PI = 3.14159265358979;
 // ── Sphere intersection ──────────────────────────────────────────────────────
 // Returns vec2(tNear, tFar).  If the ray misses, returns (1e30, -1e30) so
 // (tNear < tFar) is false — callers should check (hit.y > hit.x && hit.y > 0).
+//
+// Numerically stable formulation (Hillaire's aerial-perspective sample uses
+// the same trick): computes the perpendicular from the sphere centre to the
+// ray line and derives the half-chord from |radius² − d⊥²| directly.  The
+// "naive" form `h = b² − (|ro|² − r²)` subtracts two ~|ro|²-scale numbers
+// and loses all precision once |ro| ≫ r — which is exactly the regime of a
+// camera high above the planet and was making the sky halo "collapse to a
+// point" from altitude.
 vec2 raySphere(vec3 ro, vec3 rd, float radius) {
-    float b = dot(ro, rd);
-    float c = dot(ro, ro) - radius * radius;
-    float h = b * b - c;
-    if (h < 0.0) return vec2(1e30, -1e30);
-    h = sqrt(h);
+    float b    = dot(ro, rd);
+    vec3  perp = ro - rd * b;         // perpendicular from sphere centre to ray line
+    float d2   = dot(perp, perp);     // squared perpendicular distance
+    float r2   = radius * radius;
+    if (d2 > r2) return vec2(1e30, -1e30);
+    float h = sqrt(r2 - d2);
     return vec2(-b - h, -b + h);
 }
 
