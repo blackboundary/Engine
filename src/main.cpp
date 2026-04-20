@@ -982,52 +982,24 @@ int main(int argc, char** argv)
             if (printMs > peakPrintMs) peakPrintMs = printMs;
         }
 
-        // Frame cap.
-        //
-        // Historically this block ran `SDL_Delay(TARGET_FRAME_TIME - wall)` to
-        // cap at TARGET_FPS.  That worked under MAILBOX present mode (PR #8)
-        // because MAILBOX never blocks the CPU, so our manual sleep was the
-        // only pacing source — and a few ms of Windows-scheduler overshoot
-        // didn't matter, it was just absorbed into the next MAILBOX present.
-        //
-        // PR #28 switched to VSYNC.  Under VSYNC,
-        // `SDL_AcquireGPUSwapchainTexture` blocks the CPU until the next
-        // VBlank when frames-in-flight is 1.  That means the VBlank is *the*
-        // pacing source — and an additional `SDL_Delay` running alongside
-        // becomes a second, unreliable clock.
-        //
-        // On Windows the scheduler granularity is ~1 ms with
-        // `timeBeginPeriod(1)` and up to 15.6 ms without.  Even with the
-        // finest granularity, `SDL_Delay(n)` regularly overshoots `n` by
-        // 0.5–10 ms under DWM / power-state / background-work pressure.
-        //
-        // When `SDL_Delay` overshoots the current VBlank deadline, the next
-        // frame's `AcquireGPUSwapchainTexture` has to wait for the *next*
-        // VBlank = an extra 16.67 ms.  That manifests as a visible dropped
-        // frame — exactly the stutter in PR #28 metrics:
-        //   worst window: dt=26 ms, wall=14.58 ms, everything else ≈2 ms
-        //   ⇒ ~10 ms of pdt unaccounted for, consistent with the sleep
-        //   overshooting the VBlank window.
-        //
-        // The directional pattern the user reported ("stutter disappears in
-        // some directions, returns when looking back") also matches: when
-        // the view contains less terrain, `wall` is small (2 ms), so
-        // `sleepTimeMs` is large (~14 ms) — plenty of room for the
-        // scheduler to overshoot.  When the view is terrain-heavy, `wall`
-        // is large and `sleepTimeMs` is small, less room to overshoot.
-        //
-        // FIX: stop calling `SDL_Delay` for frame capping.  VSYNC paces the
-        // loop via acquire-swapchain-blocking which is the canonical,
-        // drift-free vsync-paced loop.  `timeSleepMs` / `peakSleepMs` now
-        // read 0 — that is the correct steady-state value for a
-        // vsync-paced frame, and it's how we will verify this PR's effect.
-        //
-        // If we ever need to cap below the monitor refresh (e.g. 30 FPS
-        // mode), restore this block gated on present-mode != VSYNC, or use
-        // a high-precision spin-wait instead of SDL_Delay.
-        g_frameStats.timeSleepMs = 0.0f;
+        // Frame cap
         uint64_t frameEndTime = SDL_GetPerformanceCounter();
         double frameElapsedMs = static_cast<double>((frameEndTime - frameStartTime) * 1000 / SDL_GetPerformanceFrequency());
+        double sleepTimeMs = TARGET_FRAME_TIME - frameElapsedMs;
+        // G-loop diagnostic: measure actual SDL_Delay duration.  On Windows
+        // the scheduler can over-sleep under DWM / power-state pressure;
+        // this catches that case even though SDL_Delay's requested interval
+        // looks fine.  Records 0 when no sleep was needed (e.g. the frame ran
+        // over-budget already).
+        if (sleepTimeMs > 0) {
+            uint64_t const sleepStart = SDL_GetPerformanceCounter();
+            SDL_Delay(static_cast<Uint32>(sleepTimeMs));
+            uint64_t const sleepEnd = SDL_GetPerformanceCounter();
+            float sleepMs = static_cast<float>(
+                (sleepEnd - sleepStart) * 1000.0 / SDL_GetPerformanceFrequency());
+            g_frameStats.timeSleepMs = sleepMs;
+            if (sleepMs > peakSleepMs) peakSleepMs = sleepMs;
+        }
 
         titleAccum    += dt;
         titleCpuAccum += frameElapsedMs;
