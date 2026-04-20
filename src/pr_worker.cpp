@@ -148,7 +148,7 @@ void pollSplitResults() {
             // recycled for a different chunk after a free).  Discard the
             // children and do NOT touch result.parent — the address may
             // belong to deleted memory or to an unrelated live chunk.
-            for (int i = 0; i < 4; i++) delete result.children[i];
+            for (int i = 0; i < 4; i++) freeChunk(result.children[i]);
         } else {
             // gen still in the set => parent has not been merged or freed
             // since requestSplit, so result.parent is the same chunk we
@@ -183,7 +183,7 @@ void pollSplitResults() {
         }
         if (!allOk) {
             for (int i = 0; i < 4; i++) {
-                delete result.children[i];
+                freeChunk(result.children[i]);
                 result.children[i] = nullptr;
             }
             result.parent->pendingSplit    = false;
@@ -202,7 +202,7 @@ void pollSplitResults() {
         for (auto& result : toAttach) {
             for (int i = 0; i < 4; i++) {
                 freeMeshSlot(result.children[i]->mesh);
-                delete result.children[i];
+                freeChunk(result.children[i]);
                 result.children[i] = nullptr;
             }
             result.parent->pendingSplit    = false;
@@ -216,7 +216,7 @@ void pollSplitResults() {
         for (auto& result : toAttach) {
             for (int i = 0; i < 4; i++) {
                 freeMeshSlot(result.children[i]->mesh);
-                delete result.children[i];
+                freeChunk(result.children[i]);
                 result.children[i] = nullptr;
             }
             result.parent->pendingSplit    = false;
@@ -248,4 +248,26 @@ WorkerStats workerGetStats() {
 int workerRequestQueueSize() {
     std::lock_guard<std::mutex> lock(g_requestMutex);
     return static_cast<int>(g_requestQueue.size());
+}
+
+void drainResultQueue() {
+    // Called on shutdown, AFTER stopMeshWorker has joined the workers.  By
+    // this point g_workerRunning is false and no thread is pushing, so we
+    // could skip the lock — take it anyway for defensive correctness (cheap
+    // on an uncontended mutex).
+    std::deque<SplitResult> leftover;
+    {
+        std::lock_guard<std::mutex> lock(g_resultMutex);
+        leftover.swap(g_resultQueue);
+    }
+    for (auto& result : leftover) {
+        // No mesh-pool slots were allocated for these (alloc happens in
+        // pollSplitResults, which was not called on these results).  Only
+        // the Chunk destructor — and transitively ~Mesh → ~vector — needs
+        // to run to release the generateMesh() vertex/index buffers.
+        for (int i = 0; i < 4; i++) freeChunk(result.children[i]);
+    }
+    // g_validSplitGens entries for these gens are stale but harmless: the
+    // set itself is a static container whose own destructor runs on
+    // process exit; it owns no Chunk memory.
 }

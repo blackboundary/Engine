@@ -696,6 +696,16 @@ void initPlanet() {
     }
 }
 
+// Shutdown counterpart to initPlanet.  Walks every live chunk reachable from
+// the 6 roots, cancels any in-flight pending splits, releases GPU mesh-pool
+// slots, and enqueues every chunk into g_deletionQueue.  Caller must drain
+// that queue via processDeferredDeletions(INT_MAX) before destroyChunkAllocator
+// to actually invoke ~Chunk() (which frees the Mesh's vertex/index vectors).
+void destroyPlanet() {
+    for (Chunk* r : roots) freeChunkSubtree(r);
+    roots.clear();
+}
+
 // Adaptive LOD update: caps background splits based on queue depth
 void updatePlanet(const FrameContext& ctx) {
     {
