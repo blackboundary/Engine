@@ -160,12 +160,23 @@ int main(int, char**)
 
     // Latency tuning.  Default SDL3 GPU state is VSYNC + 2 frames-in-flight,
     // which puts a ~2-VBlank floor under input-to-display latency (~33 ms at
-    // 60 Hz) and lets CPU->GPU backpressure accumulate inside
-    // SDL_SubmitGPUCommandBuffer.  Prefer MAILBOX (present-latest, no tear)
-    // when the driver supports it; fall back to VSYNC (always supported) so
-    // this is safe on any platform.  Also cap the pipeline to 1 frame in
-    // flight so a single F1 press is visible on the very next presented
-    // image instead of queued behind an older frame.
+    // 60 Hz).  Prefer MAILBOX (present-latest, no tear) when the driver
+    // supports it; fall back to VSYNC (always supported) so this is safe on
+    // any platform.
+    //
+    // frames-in-flight history:
+    //   PR #8 set this to 1 to minimize F1-to-screen latency.
+    //   PR #23 then showed (metrics.txt) that this was paying a heavy cost:
+    //   `peak sub` (main render SDL_SubmitGPUCommandBuffer) spiked to 4.36 ms
+    //   on big-draw frames because the driver has to fence-wait for the
+    //   previous frame's GPU work to complete before it can queue the next
+    //   one — while `peak acq-swap` stayed tiny (<0.1 ms), proving the stall
+    //   is at submit-fence time, not at swapchain acquire.
+    //   G2 bumps this back to 2 so the GPU can work on frame N-1 while the
+    //   CPU records frame N, eliminating the submit-fence stall.  At the
+    //   game's ~1 ms steady-state frame time this adds ~1 ms of input
+    //   latency; at 60 Hz display refresh the monitor-side vblank latency
+    //   dominates this tradeoff anyway.
     if (SDL_WindowSupportsGPUPresentMode(g_gpu.device, window, SDL_GPU_PRESENTMODE_MAILBOX)) {
         if (!SDL_SetGPUSwapchainParameters(g_gpu.device, window,
                                            SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
@@ -174,8 +185,8 @@ int main(int, char**)
                          SDL_GetError());
         }
     }
-    if (!SDL_SetGPUAllowedFramesInFlight(g_gpu.device, 1)) {
-        std::fprintf(stderr, "SDL_SetGPUAllowedFramesInFlight(1) failed: %s — using default (2)\n",
+    if (!SDL_SetGPUAllowedFramesInFlight(g_gpu.device, 2)) {
+        std::fprintf(stderr, "SDL_SetGPUAllowedFramesInFlight(2) failed: %s — using default\n",
                      SDL_GetError());
     }
 
@@ -488,9 +499,12 @@ int main(int, char**)
         SDL_GPUTexture* swap = nullptr;
         {
             // Split acquire into cmd-buffer acquire and swapchain acquire.
-            // Swapchain acquire is the SDL call that blocks on GPU
-            // back-pressure under MAILBOX with frames-in-flight=1; isolating
-            // it pinpoints GPU-side stalls versus command-buffer pool waits.
+            // Swapchain acquire is the SDL call that *can* block on GPU
+            // back-pressure under MAILBOX; isolating it pinpoints GPU-side
+            // stalls versus command-buffer pool waits.  With frames-in-flight
+            // raised to 2 (G2, see latency-tuning block), this is expected to
+            // remain cheap; the previous submit-fence stall moves off the
+            // critical path rather than changing phase.
             double const qpcFreq = static_cast<double>(SDL_GetPerformanceFrequency());
             uint64_t const t0 = SDL_GetPerformanceCounter();
             cmd = SDL_AcquireGPUCommandBuffer(g_gpu.device);
