@@ -384,8 +384,16 @@ static std::vector<Chunk*> g_deletionQueue;
 // during the recursive walk; converted to ms once at the end of
 // updatePlanet() to avoid per-node division + SDL_GetPerformanceFrequency()
 // calls.  Reset at the start of each updatePlanet() call.
-static uint64_t g_updVisTicks  = 0;
-static uint64_t g_updFracTicks = 0;
+static uint64_t g_updVisTicks      = 0;
+static uint64_t g_updFracTicks     = 0;
+// Sub-breakdown of the 'rest' residual to localise LOD decision churn
+// (requestSplit bursts, triggered by mixed near+far view boundaries where
+// many chunks sit at the split/merge threshold) from traversal overhead
+// (child-sort on non-leaf nodes).  Converted to ms once per frame in
+// updatePlanet().
+static uint64_t g_updReqSplitTicks = 0;
+static uint64_t g_updSortTicks     = 0;
+static int      g_updReqSplitCount = 0;
 
 void freeChunkSubtree(Chunk* c) {
     if (!c) return;
@@ -532,12 +540,17 @@ void update(Chunk* c, const FrameContext& ctx) {
         if (c->isLeaf && !c->pendingSplit) {
             if (SDL_GetPerformanceCounter() >= ctx.splitDeadline) return;
             if (g_splitsThisFrame >= g_splitsCapThisFrame) return;
+            uint64_t _rs0 = SDL_GetPerformanceCounter();
             requestSplit(c);
+            g_updReqSplitTicks += (SDL_GetPerformanceCounter() - _rs0);
+            g_updReqSplitCount++;
             g_splitsThisFrame++;
         }
         if (!c->isLeaf) {
             int order[4];
+            uint64_t _so0 = SDL_GetPerformanceCounter();
             sortChildrenByDistance(c->children, order, ctx);
+            g_updSortTicks += (SDL_GetPerformanceCounter() - _so0);
             for (int i = 0; i < 4; i++) update(c->children[order[i]], ctx);
         }
     } else if (c->isLeaf) {
@@ -548,7 +561,9 @@ void update(Chunk* c, const FrameContext& ctx) {
         // Chunk not visible — preserve subtree (don't merge, don't recurse)
     } else {
         int order[4];
+        uint64_t _so0 = SDL_GetPerformanceCounter();
         sortChildrenByDistance(c->children, order, ctx);
+        g_updSortTicks += (SDL_GetPerformanceCounter() - _so0);
         for (int i = 0; i < 4; i++) update(c->children[order[i]], ctx);
     }
 }
@@ -574,11 +589,17 @@ void updatePlanet(const FrameContext& ctx) {
     g_splitsThisFrame = 0;
     g_updVisTicks = 0;
     g_updFracTicks = 0;
+    g_updReqSplitTicks = 0;
+    g_updSortTicks = 0;
+    g_updReqSplitCount = 0;
     for (auto r : roots) update(r, ctx);
     // Convert tick accumulators to milliseconds for the frame breakdown.
     // SDL_GetPerformanceFrequency() is called exactly once per frame here
     // instead of once per node inside update().
     float const freq = static_cast<float>(SDL_GetPerformanceFrequency());
-    g_frameStats.updVisMs  = static_cast<float>(g_updVisTicks)  * 1000.0f / freq;
-    g_frameStats.updFracMs = static_cast<float>(g_updFracTicks) * 1000.0f / freq;
+    g_frameStats.updVisMs       = static_cast<float>(g_updVisTicks)      * 1000.0f / freq;
+    g_frameStats.updFracMs      = static_cast<float>(g_updFracTicks)     * 1000.0f / freq;
+    g_frameStats.updReqSplitMs  = static_cast<float>(g_updReqSplitTicks) * 1000.0f / freq;
+    g_frameStats.updSortMs      = static_cast<float>(g_updSortTicks)     * 1000.0f / freq;
+    g_frameStats.updReqSplitCount = g_updReqSplitCount;
 }
