@@ -1,0 +1,15 @@
+# Build artifacts
+obj/
+*.o
+*.d
+pr
+pr.exe
+
+# Runtime output
+metrics.txt
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
