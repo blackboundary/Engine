@@ -37,7 +37,7 @@ extern Vec3 planetCenter;
 // ── LOD constants ─────────────────────────────────────────────────────────────
 const float SPLIT_SCREEN_FRACTION = 0.95f;     // base screen-fraction trigger
 const float LOD_FINE_BIAS         = 0.8f;      // threshold += this × level/MAX_LEVEL
-const float LOD_NEAR_RADIUS       = 300.0f;    // distance for near-boost activation
+const float LOD_NEAR_RADIUS       = 30000.0f;    // distance for near-boost activation
 const float LOD_NEAR_BOOST        = 3.0f;      // max multiplier when very close
 const float MERGE_HYSTERESIS      = 1.5f;      // merge = split / MERGE_HYSTERESIS
 const float LOD_ELEV_BIAS         = 0.8f;      // max bonus fraction for elevated chunks
@@ -45,7 +45,7 @@ const float LOD_ELEV_BIAS         = 0.8f;      // max bonus fraction for elevate
 // Altitude-LOD boost: allows max LOD at higher altitudes for chunks below camera.
 // Applies only when the chunk is roughly below the camera (dot product check).
 static const float ALT_LOD_MAX_BOOST = 6.0f;     // max multiplier at full effect
-static const float ALT_LOD_RANGE     = 50000.0f; // altitude at which boost reaches full
+static const float ALT_LOD_RANGE     = 100000.0f; // altitude at which boost reaches full
 static const float ALT_LOD_DOT_MIN   = 0.3f;     // min cam-down·cam→chunk alignment
 static const float ALT_LOD_DOT_FULL  = 0.9f;     // alignment at which boost is at full
 static const float ALT_LOD_MIN_ALT_M = 100.0f;   // camera altitude below which boost is off

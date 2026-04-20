@@ -42,9 +42,7 @@ inline constexpr uint32_t CHUNK_IDX_COUNT  = GRID*GRID*6 + 4*GRID*6;           /
 
 // ── Mesh pool sizing ──────────────────────────────────────────────────────────
 // Sized for observed worst-case leaf count (~1000 draws) plus 4× headroom for
-// deep LOD excursions.  Previously 16384, which allocated ~1.2 GB of GPU memory
-// while peak usage was ~6%.  At 4096 slots the pool is ~300 MB and still covers
-// benchmark load comfortably.
-inline constexpr uint32_t POOL_MAX_CHUNKS   = 4096;        // max number of chunks in the pool at once
+// deep LOD excursions. 16384, which allocates ~1.2 GB of GPU memory.
+inline constexpr uint32_t POOL_MAX_CHUNKS   = 16384;        // max number of chunks in the pool at once
 inline constexpr uint32_t POOL_MAX_VERTICES = POOL_MAX_CHUNKS * CHUNK_VERT_COUNT;
 inline constexpr uint32_t POOL_MAX_INDICES  = POOL_MAX_CHUNKS * CHUNK_IDX_COUNT;
