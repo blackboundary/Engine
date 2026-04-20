@@ -10,6 +10,27 @@ For build/run instructions, controls, and a feature overview, see
 
 ---
 
+## Table of contents
+
+1. [One-paragraph summary](#1-one-paragraph-summary)
+2. [File map](#2-file-map)
+3. [Coordinate systems and precision](#3-coordinate-systems-and-precision)
+4. [Quadtree LOD](#4-quadtree-lod)
+5. [Threading model](#5-threading-model)
+6. [Mesh pool and staging ring](#6-mesh-pool-and-staging-ring)
+7. [Render pipeline](#7-render-pipeline)
+8. [Atmosphere](#8-atmosphere-rayleigh--mie)
+9. [Performance instrumentation](#9-performance-instrumentation-pr-7)
+10. [Debug hotkeys](#10-debug-hotkeys-maincpp)
+11. [Tuning constants](#11-tuning-constants-quick-reference)
+12. [Performance / correctness history](#12-performance-history-where-the-current-numbers-come-from)
+13. [Extending the engine](#13-extending-the-engine)
+
+Each systems-level section (§4–§7) ends with a **mermaid diagram** showing the
+CPU-side control flow for that subsystem.
+
+---
+
 ## 1. One-paragraph summary
 
 Planet Renderer draws a procedurally generated planet as a **cube-mapped
@@ -168,6 +189,27 @@ may request splits. Budget is computed each frame as
 enqueued this frame — they resume next frame. `MAX_SPLITS_PER_FRAME = 16`
 caps queue depth regardless of budget.
 
+### 4.6 Diagram — `update(c, ctx)` decision flow
+
+```mermaid
+flowchart TD
+    U["update(c, ctx)"] --> HC{"aabbCached?"}
+    HC -- no --> AC["compute chunkAABB<br/>cache permanently"]
+    HC -- yes --> V
+    AC --> V{"SAT visibility<br/>(+ horizon occlusion)"}
+    V -- no --> Pr["cachedVisible = false<br/>visibilityCached = true<br/>prune subtree"]
+    V -- yes --> F["cachedVisible = true<br/>visibilityCached = true<br/>frac = chunkScreenFraction(c, ctx)"]
+    F --> Dec{"derive doSplit / doMerge<br/>from single frac"}
+    Dec -- "doSplit &amp; isLeaf<br/>&amp; !pendingSplit<br/>&amp; budget OK" --> Rq["requestSplit(c)<br/>(async, §5)"]
+    Dec -- "doSplit &amp; !isLeaf" --> Re1["recurse into 4 children<br/>sorted by camera distance"]
+    Dec -- "doMerge &amp; !isLeaf" --> Mg["merge(c)<br/>frees children + GPU slots"]
+    Dec -- "otherwise" --> Stay["node stays as-is;<br/>recurse if !isLeaf"]
+```
+
+> Both the AABB cache and the fused split/merge decision are PR #6 work — pre-PR
+> #6 `chunkScreenFraction` ran twice (once inside `shouldSplit`, once inside
+> `shouldMerge`), and `chunkAABB` recomputed 9 `cubeToSphere` calls per visit.
+
 ---
 
 ## 5. Threading model
@@ -191,12 +233,31 @@ Two mutex-protected `std::deque`s:
 - `g_resultQueue` — workers enqueue `SplitResult`; main dequeues in
   `pollSplitResults()`.
 
-`g_validSplitParents` (a `std::unordered_set<Chunk*>`) tracks parents with a
-pending split. If the parent is merged before its result returns, its pointer
-is erased from the set; when the stale result eventually arrives,
-`pollSplitResults` sees the parent is no longer valid, deletes the 4 orphan
-children, and moves on. This is the main-thread-side **use-after-free guard**
-for the async pipeline.
+`g_validSplitGens` (a `std::unordered_set<uint64_t>`) tracks in-flight splits
+**by monotonic generation id**, not by raw pointer. The flow:
+
+1. `requestSplit(c)` allocates `gen = g_nextSplitGen++`, stores it on the
+   chunk as `pendingSplitGen`, inserts it into `g_validSplitGens`, and pushes
+   a `SplitRequest{parent, gen, …}` onto the queue.
+2. The worker copies `gen` verbatim into the `SplitResult{parent, gen,
+   children[4]}` it emits.
+3. `pollSplitResults()` looks up `result.gen` in the set:
+   - **hit** → the split is still valid, erase the gen, attach the four
+     children to `result.parent`, upload meshes, clear `pendingSplit` /
+     `pendingSplitGen`.
+   - **miss** → the parent was merged or freed in the meantime; delete the 4
+     orphan children and **never dereference `result.parent`** (its address
+     may belong to deleted memory or, worse, to an unrelated new chunk).
+
+`merge(c)` and `freeChunkSubtree(c)` erase the chunk's `pendingSplitGen` from
+the set on cancellation. This is the main-thread-side **use-after-free + ABA
+guard** for the async pipeline — see PR #12. Earlier versions (pre-PR #12)
+keyed the validity set by raw `Chunk*`, which was vulnerable to allocator
+address reuse: if the C++ allocator recycled a freed chunk's address for a
+new split-pending chunk before the stale result arrived, the pointer would
+compare-equal to a live but unrelated chunk and `pollSplitResults` would
+attach the wrong children. The monotonic gen is always unique per `requestSplit`
+call, so the only collision is intentional (same split, same gen).
 
 ### 5.3 Poll timing
 
@@ -205,6 +266,40 @@ after the frame-cap sleep, so the GPU is idle and the driver isn't fighting
 the uploads for resources. Upload cost lands in the `upload:` breakdown
 column, which is therefore a *lagging* measurement of the previous frame's
 churn.
+
+### 5.4 Diagram — async split handshake
+
+```mermaid
+sequenceDiagram
+    participant Main as Main thread
+    participant RQ as g_requestQueue
+    participant W as Worker (1 of 8)
+    participant SQ as g_resultQueue
+    participant VG as g_validSplitGens<br/>(unordered_set&lt;uint64_t&gt;)
+
+    Note over Main: update() decides to split chunk c
+    Main->>Main: gen = g_nextSplitGen++<br/>c.pendingSplit = true<br/>c.pendingSplitGen = gen
+    Main->>VG: insert(gen)
+    Main->>RQ: push SplitRequest{c, gen, u/v bounds, level, face}
+
+    W->>RQ: pop request (blocks on cv)
+    Note over W: Build 4 child Chunks,<br/>run generateMesh on each<br/>(pure CPU, no GPU calls)
+    W->>SQ: push SplitResult{c, gen, children[4]}
+
+    Note over Main: Later in the frame: pollSplitResults()
+    Main->>SQ: swap out queue under lock
+    loop each result
+        Main->>VG: find(result.gen)
+        alt gen present (valid)
+            Main->>VG: erase(gen)
+            Main->>Main: alloc 4 pool slots<br/>batch-upload via staging ring (§6)<br/>attach children to result.parent<br/>clear pendingSplit / pendingSplitGen
+        else gen absent (stale)
+            Main->>Main: delete 4 orphan children<br/>never dereference result.parent
+        end
+    end
+
+    Note over Main,VG: Cancellation paths:<br/>merge(c) / freeChunkSubtree(c)<br/>erase(c.pendingSplitGen) → ABA-safe<br/>even if the allocator recycles c's address.
+```
 
 ---
 
@@ -233,13 +328,21 @@ PR #5 shrunk the pool from 16 384 → 4 096 slots (the peak observed load was
 `MeshPool` uses a **bump + free-list** hybrid:
 
 - A free-list `std::deque<FreeEntry>` of raw `{vertexOffset, indexOffset}`
-  pairs — recycles holes left behind when a chunk merges.
+  pairs — recycles holes left behind when a chunk merges. **Every free-list
+  entry is chunk-sized** (enforced by `MeshPool::free`, which only recycles
+  slots whose `vertexCount`/`indexCount` equal `CHUNK_VERT_COUNT` /
+  `CHUNK_IDX_COUNT`).
 - A high-water bump allocator (`usedVertices`, `usedIndices`) for fresh slots
-  when the free-list is empty.
+  when the free-list is empty or the request is non-chunk-sized.
 
-The free-list stores raw offsets (not slot indices) specifically so non-chunk
-allocations (e.g. the player marker mesh at ~1200 verts but non-standard index
-count) can coexist with chunk allocations without breaking stride.
+`MeshPool::alloc(vertexCount, indexCount, …)` therefore only pops the free
+list when **both counts match the chunk size**. Non-chunk allocations (the
+player marker mesh at ~486 vertices, any future debug/gizmo meshes) always
+bump-allocate. This is enforced since PR #12 — previously `alloc` would pop a
+chunk-sized slot for any request and stamp the caller's smaller counts onto
+it, and the subsequent `free` would reject it at the size check, permanently
+leaking that pool slot. The bug was latent (player mesh runs at startup
+before any chunk is freed), but brittle to future code.
 
 Shared `g_meshPool.mutex` serialises alloc/free between whoever calls them —
 currently main only, but the mutex keeps `printMeshPoolStats`,
@@ -275,6 +378,41 @@ The staged path (PR #9) uses the **persistent staging ring**:
 
 PR #9 collapsed the median `peak upl` from ~2 ms → 0.06 ms (most frames now
 have zero upload cost).
+
+### 6.4 Diagram — staged upload path (`uploadMeshBatchStaged`)
+
+```mermaid
+sequenceDiagram
+    participant Poll as pollSplitResults (main)
+    participant Pool as MeshPool<br/>(VBO + IBO)
+    participant Ring as Staging ring<br/>(persistent transfer buffers)
+    participant CB as GPU cmd buffer
+    participant GPU as GPU
+
+    Note over Poll: results already filtered by gen (§5.4)
+    loop each valid result
+        Poll->>Pool: alloc 4 slots<br/>(chunk-sized → pops free list<br/>other sizes → bump-allocate)
+    end
+
+    Poll->>CB: SDL_AcquireGPUCommandBuffer
+
+    loop sub-batch of ≤ UPLOAD_RING_CHUNKS = 128
+        Poll->>Ring: Map VBO ring (cycle = true)
+        Poll->>Ring: memcpy flattened child vertices
+        Poll->>Ring: Unmap
+        Poll->>Ring: Map IBO ring (cycle = true)
+        Poll->>Ring: memcpy flattened child indices
+        Poll->>Ring: Unmap
+        Poll->>CB: begin copy pass
+        Poll->>CB: UploadToGPUBuffer VBO (per-chunk offsets)
+        Poll->>CB: UploadToGPUBuffer IBO (per-chunk offsets)
+        Poll->>CB: end copy pass
+    end
+
+    Poll->>GPU: SDL_SubmitGPUCommandBuffer
+
+    Note over Ring: cycle = true rotates the driver's<br/>internal backing if the previous copy<br/>hasn't finished — safe reuse, no manual fences.
+```
 
 ---
 
@@ -321,28 +459,64 @@ The sky pipeline uses:
 1. `dt` → stats reset, sun update, worker stats snapshot.
 2. Mouse look + key events → roll → `orthonormalize` → velocity integration →
    `transform_recenter`.
-3. `evalSurfacePos` to plant the player marker on the terrain.
-4. Build `FrameContext` (view matrix, SAT near-plane extents, sun, cull-camera
+3. **Resize check.** Cache the old `SCREEN_WIDTH`/`SCREEN_HEIGHT`, call
+   `SDL_GetWindowSize`, and compare the new values against the cached ones.
+   Only when a real delta is observed does `updateDepthTextureUponWindowResize`
+   release + recreate the `D32_FLOAT` depth texture. (The `bool` return of
+   `SDL_GetWindowSize` is a *success* status — not a *changed* signal. Using
+   it as the "changed" flag was PR #12's bug #1: the depth texture was
+   released and recreated every frame.)
+4. `evalSurfacePos` to plant the player marker on the terrain.
+5. Build `FrameContext` (view matrix, SAT near-plane extents, sun, cull-camera
    absolute position, LOD budget deadline).
-5. `updatePlanet(ctx)` — quadtree traversal, visibility cache population,
+6. `updatePlanet(ctx)` — quadtree traversal, visibility cache population,
    split requests / sync merges.
-6. `SDL_AcquireGPUCommandBuffer` + `SDL_AcquireGPUSwapchainTexture` (timed as
+7. `SDL_AcquireGPUCommandBuffer` + `SDL_AcquireGPUSwapchainTexture` (timed as
    `acquire:` — if this blocks the GPU is the bottleneck).
-7. Terrain render pass:
+8. Terrain render pass:
    - Bind fill/wire pipeline, set viewport/scissor.
    - Push `FrameUBO`, bind pool VBO + IBO.
    - `drawChunk` recursion: invisible subtrees pruned early; leaves push
      `ChunkUBO` and draw indexed.
-8. Sky pass (`drawSky`): full-screen pipeline ray-marches the atmosphere with
+9. Sky pass (`drawSky`): full-screen pipeline ray-marches the atmosphere with
    depth-buffer awareness so only rays not already blocked by terrain run the
    full integrator.
-9. `SDL_SubmitGPUCommandBuffer`.
-10. Wall-clock measurement (`timeWallMs`) — full CPU frame time pre-sleep.
-11. Window title update + breakdown print (every ~500 ms).
-12. Frame cap `SDL_Delay` toward `TARGET_FPS = 60`.
-13. `pollSplitResults` — drains results and uploads through the staging ring.
+10. `SDL_SubmitGPUCommandBuffer`.
+11. Wall-clock measurement (`timeWallMs`) — full CPU frame time pre-sleep.
+12. Window title update + breakdown print (every ~500 ms).
+13. Frame cap `SDL_Delay` toward `TARGET_FPS = 60`.
+14. `pollSplitResults` — drains results and uploads through the staging ring.
 
-### 7.4 Presentation / latency
+### 7.4 Diagram — top-level per-frame flow (main thread)
+
+```mermaid
+flowchart TD
+    Poll["SDL event pump<br/>(F1..F9 hotkeys, mouse, keys)"] --> Sim["integrate velocity<br/>transform_recenter<br/>orthonormalize"]
+    Sim --> Rsz["resize check<br/>compare (W,H) to cached<br/>recreate depth tex only on real delta"]
+    Rsz --> Surf["evalSurfacePos<br/>plant player marker"]
+    Surf --> Ctx["build FrameContext<br/>view matrix, frustum,<br/>LOD budget deadline"]
+    Ctx --> Upd["updatePlanet(ctx)<br/>quadtree traverse<br/>split/merge decisions<br/>(see §4.6)"]
+    Upd --> Acq["SDL_AcquireGPUCommandBuffer<br/>+ SDL_AcquireGPUSwapchainTexture<br/>(timed: acquire)"]
+    Acq --> Terrain["Terrain pass<br/>bind fill/wire pipeline<br/>push FrameUBO, bind pool VBO/IBO<br/>drawChunk recursion<br/>(leaves push ChunkUBO)"]
+    Terrain --> Sky["Sky pass<br/>full-screen atmosphere<br/>ray-march Rayleigh + Mie<br/>(depth-aware)"]
+    Sky --> Sub["SDL_SubmitGPUCommandBuffer<br/>(timed: submit)"]
+    Sub --> Wall["measure wall time<br/>window title + breakdown print"]
+    Wall --> Sleep["SDL_Delay to TARGET_FPS = 60"]
+    Sleep --> PR["pollSplitResults<br/>validate by gen (§5.4)<br/>upload via staging ring (§6.4)<br/>(timed: upload, lags by 1 frame)"]
+    PR --> Poll
+
+    classDef gpu fill:#e3f2fd,stroke:#1976d2;
+    classDef cpu fill:#fff3e0,stroke:#e65100;
+    classDef drain fill:#f3e5f5,stroke:#6a1b9a;
+    class Acq,Terrain,Sky,Sub gpu;
+    class Poll,Sim,Rsz,Surf,Ctx,Upd,Wall,Sleep cpu;
+    class PR drain;
+```
+
+> Colours: **orange** = pure CPU work, **blue** = GPU command recording /
+> submit, **purple** = worker-drain + upload (runs after the frame-cap sleep).
+
+### 7.5 Presentation / latency
 
 PR #8 set two SDL3 properties right after `SDL_ClaimWindowForGPUDevice`:
 
@@ -477,7 +651,7 @@ Defined in `pr_config.h`; most consequential:
 
 ---
 
-## 12. Performance history (where the current numbers come from)
+## 12. Performance / correctness history (where the current numbers come from)
 
 | PR | Change | Observable effect |
 |---|---|---|
@@ -487,6 +661,8 @@ Defined in `pr_config.h`; most consequential:
 | #8 | `SDL_SetGPUAllowedFramesInFlight(1)` + MAILBOX present mode. | Input-to-display latency from ~33 ms + stall to ~1 VBlank. `peak sub` 13 ms → sub-ms steady state. |
 | #9 | Persistent `SDL_GPUTransferBuffer` staging ring in `pollSplitResults`. | `peak upl` median 2 ms → 0.06 ms; zero per-frame TB alloc/release. |
 | #10 | Fixed `printMeshPoolStats` re-entering `g_meshPool.mutex` (F6 deadlock). | Correctness — F6 no longer hangs the app. |
+| #11 | Added this architecture document. | No runtime effect. |
+| #12 | Three audit-confirmed bug fixes: (a) depth texture only recreated on real resize delta, not on every `SDL_GetWindowSize` call; (b) worker split-validity set re-keyed from raw `Chunk*` to monotonic `uint64_t` generation ids — ABA-safe under allocator address reuse; (c) `MeshPool::alloc` only pops the free list for chunk-sized requests. | Correctness — eliminates per-frame depth-texture churn, an ABA hazard on the worker handshake, and a latent pool-slot-leak path. |
 
 After all of the above, a steady-state benchmark (`F9`) with ~1000 draws on a
 mid-range GPU sits around `total_avg ≈ 1.0 ms`, `peak wall` worst ≈ 6 ms —
