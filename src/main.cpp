@@ -123,9 +123,22 @@ int main(int, char**)
         return 1;
     }
 
-    // Open the metrics log.  Truncated each run so post-session parsing is
-    // unambiguous; a fresh run produces a fresh file.  Written CWD-relative
-    // so on Windows it lands next to the launched binary.
+    SDL_Window* window = SDL_CreateWindow("Planet", SCREEN_WIDTH, SCREEN_HEIGHT, SDL_WINDOW_RESIZABLE);
+    if (!window) { std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError()); SDL_Quit(); return 1; }
+
+    g_gpu.device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, false, NULL);
+    if (!g_gpu.device) { std::fprintf(stderr, "SDL_CreateGPUDevice failed: %s\n", SDL_GetError()); SDL_DestroyWindow(window); SDL_Quit(); return 1; }
+
+    if (!SDL_ClaimWindowForGPUDevice(g_gpu.device, window))
+    {
+        std::fprintf(stderr, "SDL_ClaimWindowForGPUDevice failed: %s\n", SDL_GetError());
+        SDL_DestroyGPUDevice(g_gpu.device); SDL_DestroyWindow(window); SDL_Quit(); return 1;
+    }
+
+    // Open the metrics log after the SDL/GPU startup paths so the three
+    // early-return error paths above cannot skip the matching fclose at
+    // shutdown.  Truncated each run so post-session parsing is unambiguous;
+    // written CWD-relative so on Windows it lands next to the launched binary.
     g_metricsFile = std::fopen("metrics.txt", "w");
     if (!g_metricsFile) {
         std::fprintf(stderr, "metrics.txt open failed — breakdown will still print to stdout\n");
@@ -142,18 +155,6 @@ int main(int, char**)
                      "#   wall   = full CPU frame (pre-sleep)\n"
                      "#   peak*  = max observed since last print\n");
         std::fflush(g_metricsFile);
-    }
-
-    SDL_Window* window = SDL_CreateWindow("Planet", SCREEN_WIDTH, SCREEN_HEIGHT, SDL_WINDOW_RESIZABLE);
-    if (!window) { std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError()); SDL_Quit(); return 1; }
-
-    g_gpu.device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, false, NULL);
-    if (!g_gpu.device) { std::fprintf(stderr, "SDL_CreateGPUDevice failed: %s\n", SDL_GetError()); SDL_DestroyWindow(window); SDL_Quit(); return 1; }
-
-    if (!SDL_ClaimWindowForGPUDevice(g_gpu.device, window))
-    {
-        std::fprintf(stderr, "SDL_ClaimWindowForGPUDevice failed: %s\n", SDL_GetError());
-        SDL_DestroyGPUDevice(g_gpu.device); SDL_DestroyWindow(window); SDL_Quit(); return 1;
     }
 
     // Latency tuning.  Default SDL3 GPU state is VSYNC + 2 frames-in-flight,
