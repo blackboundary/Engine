@@ -380,6 +380,13 @@ static void releaseMeshBuffers(Chunk* c) {
 // observed in the post-PR#14 trace.
 static std::vector<Chunk*> g_deletionQueue;
 
+// Per-frame tick accumulators for update() sub-phases.  Accumulated inline
+// during the recursive walk; converted to ms once at the end of
+// updatePlanet() to avoid per-node division + SDL_GetPerformanceFrequency()
+// calls.  Reset at the start of each updatePlanet() call.
+static uint64_t g_updVisTicks  = 0;
+static uint64_t g_updFracTicks = 0;
+
 void freeChunkSubtree(Chunk* c) {
     if (!c) return;
     if (c->pendingSplit) {
@@ -483,7 +490,15 @@ static void sortChildrenByDistance(Chunk* children[4], int order[4], const Frame
 }
 
 // ── Recursive LOD update ─────────────────────────────────────────────────────
+// Sub-phase timing: two per-node QueryPerformanceCounter reads bracket
+// isChunkVisible() and chunkScreenFraction(), which are the two non-trivial
+// per-node compute phases.  Accumulated into g_frameStats so the frame
+// breakdown can print a `peak upd` split into vis / frac / residual (=
+// recursion + sort + decisions + requestSplit).  At ~1200 live chunks ×
+// 3 counter reads per node, measurement overhead is ~100 µs/frame on
+// Windows — small relative to the 2–3 ms we are trying to localise.
 void update(Chunk* c, const FrameContext& ctx) {
+    g_frameStats.updVisits++;
     // AABB is immutable for a given Chunk — compute it exactly once per chunk
     // lifetime.  This is the hot cost at high altitude where most of the tree
     // is visible and update() is called on thousands of nodes per frame.
@@ -493,9 +508,11 @@ void update(Chunk* c, const FrameContext& ctx) {
     }
     // Visibility does depend on the frame's camera/frustum, so it is
     // recomputed each time update() visits this chunk.
+    uint64_t _t0 = SDL_GetPerformanceCounter();
     c->cachedVisible    = isChunkVisible(c, c->cachedAABB, ctx);
     c->visibilityCached = true;
     const bool visible  = c->cachedVisible;
+    uint64_t _t1 = SDL_GetPerformanceCounter();
 
     // Compute the screen-space fraction once per node and derive both split
     // and merge decisions from it, rather than calling chunkScreenFraction
@@ -504,6 +521,12 @@ void update(Chunk* c, const FrameContext& ctx) {
     const float splitThresh = splitThreshold(c->level);
     const bool  doSplit     = frac > splitThresh && c->level < MAX_LEVEL;
     const bool  doMerge     = frac < splitThresh / MERGE_HYSTERESIS || c->level >= MAX_LEVEL;
+    uint64_t _t2 = SDL_GetPerformanceCounter();
+
+    // Accumulate ticks; convert to ms once at end of updatePlanet() to avoid
+    // per-node float division + SDL_GetPerformanceFrequency() call overhead.
+    g_updVisTicks  += (_t1 - _t0);
+    g_updFracTicks += (_t2 - _t1);
 
     if (doSplit && visible) {
         if (c->isLeaf && !c->pendingSplit) {
@@ -549,5 +572,13 @@ void updatePlanet(const FrameContext& ctx) {
         g_splitsCapThisFrame = std::max(4, MAX_SPLITS_PER_FRAME - q / 8);
     }
     g_splitsThisFrame = 0;
+    g_updVisTicks = 0;
+    g_updFracTicks = 0;
     for (auto r : roots) update(r, ctx);
+    // Convert tick accumulators to milliseconds for the frame breakdown.
+    // SDL_GetPerformanceFrequency() is called exactly once per frame here
+    // instead of once per node inside update().
+    float const freq = static_cast<float>(SDL_GetPerformanceFrequency());
+    g_frameStats.updVisMs  = static_cast<float>(g_updVisTicks)  * 1000.0f / freq;
+    g_frameStats.updFracMs = static_cast<float>(g_updFracTicks) * 1000.0f / freq;
 }

@@ -192,6 +192,9 @@ int main(int, char**)
     int   peakFreedCount       = 0;
     int   peakDeletionsCount   = 0;  // actual chunk deletes per frame (bounded by MAX_DELETIONS_PER_FRAME)
     int   peakDeletionQueueDep = 0;  // deferred-deletion backlog at end of frame
+    float peakUpdVisMs         = 0.0f;  // update() isChunkVisible() sub-phase
+    float peakUpdFracMs        = 0.0f;  // update() chunkScreenFraction() sub-phase
+    int   peakUpdVisits        = 0;     // update() invocation count
     int   peakQueuePending     = 0;
     int   peakQueueReady       = 0;
     int   peakQueueUploaded    = 0;
@@ -490,6 +493,9 @@ int main(int, char**)
         if (g_frameStats.freedChunkCount    > peakFreedCount)       peakFreedCount       = g_frameStats.freedChunkCount;
         if (g_frameStats.deletionsThisFrame > peakDeletionsCount)   peakDeletionsCount   = g_frameStats.deletionsThisFrame;
         if (g_frameStats.deletionQueueDepth > peakDeletionQueueDep) peakDeletionQueueDep = g_frameStats.deletionQueueDepth;
+        if (g_frameStats.updVisMs           > peakUpdVisMs)         peakUpdVisMs         = g_frameStats.updVisMs;
+        if (g_frameStats.updFracMs          > peakUpdFracMs)        peakUpdFracMs        = g_frameStats.updFracMs;
+        if (g_frameStats.updVisits          > peakUpdVisits)        peakUpdVisits        = g_frameStats.updVisits;
         if (g_frameStats.queuePending       > peakQueuePending)     peakQueuePending     = g_frameStats.queuePending;
         if (g_frameStats.queueReady         > peakQueueReady)       peakQueueReady       = g_frameStats.queueReady;
         if (g_frameStats.queueUploaded      > peakQueueUploaded)    peakQueueUploaded    = g_frameStats.queueUploaded;
@@ -511,7 +517,16 @@ int main(int, char**)
             if (other < 0.0f) other = 0.0f;   // can be negative by a few µs due to timer granularity
             float budget = static_cast<float>(TARGET_FRAME_TIME);
             std::printf("=== Frame Breakdown ===\n");
-            std::printf("  update:  %5.2f ms  (LOD tree traversal)\n",          g_frameStats.timeUpdateMs);
+            {
+                float residual = g_frameStats.timeUpdateMs - g_frameStats.updVisMs
+                               - g_frameStats.updFracMs    - g_frameStats.timeMergeMs;
+                if (residual < 0.0f) residual = 0.0f;  // timer granularity
+                std::printf("  update:  %5.2f ms  (vis %5.2f  frac %5.2f  mrg %5.2f  rest %5.2f  visits=%d)\n",
+                            g_frameStats.timeUpdateMs,
+                            g_frameStats.updVisMs, g_frameStats.updFracMs,
+                            g_frameStats.timeMergeMs, residual,
+                            g_frameStats.updVisits);
+            }
             std::printf("  draw:    %5.2f ms  (command recording)\n",           g_frameStats.timeDrawMs);
             std::printf("  acquire: %5.2f ms  (SDL_AcquireGPU* — GPU backpressure)\n", g_frameStats.timeAcquireMs);
             std::printf("  submit:  %5.2f ms  (GPU submit)\n",                  g_frameStats.timeSubmitMs);
@@ -531,6 +546,8 @@ int main(int, char**)
                         g_frameStats.queueUploaded);
             std::printf("  peak wall %5.2f ms  acq %5.2f ms  upd %5.2f ms  sub %5.2f ms  upl %5.2f ms\n",
                         peakWallMs, peakAcquireMs, peakUpdateMs, peakSubmitMs, peakUploadMs);
+            std::printf("  peak upd %5.2f ms   vis %5.2f  frac %5.2f  visits=%d\n",
+                        peakUpdateMs, peakUpdVisMs, peakUpdFracMs, peakUpdVisits);
             std::printf("  peak merge %5.2f ms  merges=%d  enq=%d  del=%d  queue=%d  q.ready=%d  q.pending=%d  q.upl=%d\n",
                         peakMergeMs, peakMergeCount, peakFreedCount,
                         peakDeletionsCount, peakDeletionQueueDep,
@@ -541,6 +558,8 @@ int main(int, char**)
             peakMergeMs = 0.0f;
             peakMergeCount = peakFreedCount = 0;
             peakDeletionsCount = peakDeletionQueueDep = 0;
+            peakUpdVisMs = peakUpdFracMs = 0.0f;
+            peakUpdVisits = 0;
             peakQueuePending = peakQueueReady = peakQueueUploaded = 0;
 
             // LOD convergence state
