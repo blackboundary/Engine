@@ -279,6 +279,18 @@ int main(int, char**)
     int   peakUplChildCount  = 0;
     uint32_t peakUplBytes    = 0;
 
+    // G-loop diagnostic peaks — localise the hidden stall that is not
+    // captured in timeWallMs.  Post-G2 metrics show peak wall max ~4 ms
+    // yet user-visible stall lasts hundreds of ms AND the title bar stops
+    // updating, so the main thread must be blocked in one of the zones
+    // below (all previously untimed OR timed-but-not-peak-tracked).
+    float peakDtMs         = 0.0f;  // full loop-iteration wall-clock
+    float peakDrawMs       = 0.0f;  // timeDrawMs (timed, never peak-tracked)
+    float peakOtherMs      = 0.0f;  // (timeWallMs - sum-of-timed) residual
+    float peakPrintMs      = 0.0f;  // breakdown print + title set block
+    float peakSleepMs      = 0.0f;  // actual SDL_Delay elapsed
+    float peakLoopEndMs    = 0.0f;  // SDL_GetWindowSize + depth-texture resize
+
     // ── Benchmark state ───────────────────────────────────────────────────────
     enum class BenchState { Idle, Waiting, Sampling, Done };
     BenchState benchState = BenchState::Idle;
@@ -299,6 +311,18 @@ int main(int, char**)
         currentTime = SDL_GetPerformanceCounter();
         dt = static_cast<double>((currentTime - lastTime) * 1000 / SDL_GetPerformanceFrequency());
         double dtSeconds = dt / 1000.0;
+
+        // G-loop diagnostic: track full-iteration wall-clock separately.
+        // dt captures the gap between successive frameStartTime samples, which
+        // includes every untimed zone (print, SDL_Delay, pollSplitResults,
+        // SDL_GetWindowSize+depth-resize, and any OS preemption).  If the
+        // user-visible stall isn't in timeWallMs, peakDtMs will surface it.
+        // Skip the first iteration (dt ~= 0 from the boot sentinel).
+        if (titleFrames > 0) {
+            float dtF = static_cast<float>(dt);
+            g_frameStats.dtMs = dtF;
+            if (dtF > peakDtMs) peakDtMs = dtF;
+        }
 
         // Capture previous frame's update time for LOD budget, then reset counters.
         // timeUpdateMs is intentionally NOT zeroed by reset() — it holds last frame's
@@ -585,6 +609,20 @@ int main(int, char**)
         if (g_frameStats.timeUpdateMs  > peakUpdateMs)  peakUpdateMs  = g_frameStats.timeUpdateMs;
         if (g_frameStats.timeSubmitMs  > peakSubmitMs)  peakSubmitMs  = g_frameStats.timeSubmitMs;
         if (g_frameStats.timeUploadMs  > peakUploadMs)  peakUploadMs  = g_frameStats.timeUploadMs;
+        if (g_frameStats.timeDrawMs    > peakDrawMs)    peakDrawMs    = g_frameStats.timeDrawMs;
+        // Per-frame 'other' (in-frame untimed residual).  Computed here so a
+        // single-frame spike in untimed work (e.g. an SDL_PollEvent storm)
+        // doesn't get averaged out.  Formula must mirror the one in the print
+        // block below: wall - (upd + del + draw + acq + sub).  timeUploadMs is
+        // NOT subtracted — it runs after the wall-end fence, post-sleep.
+        {
+            float timed = g_frameStats.timeUpdateMs + g_frameStats.timeDeletionsMs
+                        + g_frameStats.timeDrawMs    + g_frameStats.timeAcquireMs
+                        + g_frameStats.timeSubmitMs;
+            float otherF = g_frameStats.timeWallMs - timed;
+            if (otherF < 0.0f) otherF = 0.0f;
+            if (otherF > peakOtherMs) peakOtherMs = otherF;
+        }
 
         // Snapshot worker queue state for the breakdown (cheap — two mutex
         // acquires) and track per-window peaks.  queueUploaded reflects the
@@ -623,6 +661,7 @@ int main(int, char**)
 
         // Title bar stats + frame breakdown
         titleFrames++;
+        uint64_t const printStart = SDL_GetPerformanceCounter();
         if (titleAccum >= 500.0) {
             titleAvgMs = titleCpuAccum / titleFrames;
 
@@ -733,8 +772,18 @@ int main(int, char**)
                     g_frameStats.deletionsThisFrame,
                     g_frameStats.deletionQueueDepth,
                     peakDeletionsMs);
+            // G-loop diagnostic line — full-iteration dt + residual 'other' +
+            // untimed end-of-loop zones.  peakDt is the authoritative stall
+            // detector: if it's large while every other peak is small, the
+            // stall is OS-level preemption between frames.
+            mprintf("  peak dt  %5.2f ms   draw %5.2f  other %5.2f   print %5.2f  sleep %5.2f  loopEnd %5.2f\n",
+                    peakDtMs, peakDrawMs, peakOtherMs, peakPrintMs, peakSleepMs, peakLoopEndMs);
             mprintf("=======================\n");
             if (g_metricsFile) std::fflush(g_metricsFile);
+            // Flush stdout explicitly so the console can never lag metrics.txt
+            // on Windows — eliminates "is the print actually buffered?" as a
+            // confounding variable when correlating stall events.
+            std::fflush(stdout);
 
             peakWallMs = peakAcquireMs = peakUpdateMs = peakSubmitMs = peakUploadMs = 0.0f;
             peakMergeMs = 0.0f;
@@ -750,6 +799,8 @@ int main(int, char**)
             peakUplAcqMs = peakUplAllocMs = peakUplStageMs = peakUplSubmitMs = 0.0f;
             peakUplParentCount = peakUplChildCount = 0;
             peakUplBytes = 0;
+            peakDtMs = peakDrawMs = peakOtherMs = 0.0f;
+            peakPrintMs = peakSleepMs = peakLoopEndMs = 0.0f;
 
             // LOD convergence state
             int lodBacklog = wStats.pendingRequests + wStats.readyResults;
@@ -834,11 +885,35 @@ int main(int, char**)
             }
         }
 
+        // G-loop diagnostic: close the print-block timer.  Always runs (even
+        // on non-print frames, which will record ~0).  peakPrintMs rises only
+        // when a frame actually ran the breakdown path AND that path blocked.
+        {
+            uint64_t const printEnd = SDL_GetPerformanceCounter();
+            float printMs = static_cast<float>(
+                (printEnd - printStart) * 1000.0 / SDL_GetPerformanceFrequency());
+            g_frameStats.timePrintMs = printMs;
+            if (printMs > peakPrintMs) peakPrintMs = printMs;
+        }
+
         // Frame cap
         uint64_t frameEndTime = SDL_GetPerformanceCounter();
         double frameElapsedMs = static_cast<double>((frameEndTime - frameStartTime) * 1000 / SDL_GetPerformanceFrequency());
         double sleepTimeMs = TARGET_FRAME_TIME - frameElapsedMs;
-        if (sleepTimeMs > 0) SDL_Delay(static_cast<Uint32>(sleepTimeMs));
+        // G-loop diagnostic: measure actual SDL_Delay duration.  On Windows
+        // the scheduler can over-sleep under DWM / power-state pressure;
+        // this catches that case even though SDL_Delay's requested interval
+        // looks fine.  Records 0 when no sleep was needed (e.g. the frame ran
+        // over-budget already).
+        if (sleepTimeMs > 0) {
+            uint64_t const sleepStart = SDL_GetPerformanceCounter();
+            SDL_Delay(static_cast<Uint32>(sleepTimeMs));
+            uint64_t const sleepEnd = SDL_GetPerformanceCounter();
+            float sleepMs = static_cast<float>(
+                (sleepEnd - sleepStart) * 1000.0 / SDL_GetPerformanceFrequency());
+            g_frameStats.timeSleepMs = sleepMs;
+            if (sleepMs > peakSleepMs) peakSleepMs = sleepMs;
+        }
 
         titleAccum    += dt;
         titleCpuAccum += frameElapsedMs;
@@ -854,11 +929,15 @@ int main(int, char**)
         // previously) recreates the depth texture on every successful call,
         // i.e. every frame.  Compute the actual delta against the cached
         // dimensions instead.
-        int const prevW = SCREEN_WIDTH, prevH = SCREEN_HEIGHT;
-        SDL_GetWindowSize(window, &SCREEN_WIDTH, &SCREEN_HEIGHT);
-        bool const windowSizeChanged = (SCREEN_WIDTH != prevW) || (SCREEN_HEIGHT != prevH);
-        updateDepthTextureUponWindowResize(&g_gpu.depthTexture, g_gpu.device, windowSizeChanged);
-        if (!g_gpu.depthTexture) { std::fprintf(stderr, "Depth texture lost after resize: %s\n", SDL_GetError()); break; }
+        {
+            ScopedTimer _t(&g_frameStats.timeLoopEndMs);
+            int const prevW = SCREEN_WIDTH, prevH = SCREEN_HEIGHT;
+            SDL_GetWindowSize(window, &SCREEN_WIDTH, &SCREEN_HEIGHT);
+            bool const windowSizeChanged = (SCREEN_WIDTH != prevW) || (SCREEN_HEIGHT != prevH);
+            updateDepthTextureUponWindowResize(&g_gpu.depthTexture, g_gpu.device, windowSizeChanged);
+            if (!g_gpu.depthTexture) { std::fprintf(stderr, "Depth texture lost after resize: %s\n", SDL_GetError()); break; }
+        }
+        if (g_frameStats.timeLoopEndMs > peakLoopEndMs) peakLoopEndMs = g_frameStats.timeLoopEndMs;
     }
 
     stopMeshWorker();

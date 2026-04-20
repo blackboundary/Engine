@@ -74,6 +74,20 @@ struct FrameStats {
     float timeAcquireMs = 0.0f;   // SDL_AcquireGPU* wait (GPU backpressure)
     float timeWallMs    = 0.0f;   // full CPU wall-clock time for the frame
 
+    // Diagnostic timers for previously-untimed zones between frames.  Added
+    // because peak wall (wall) max stayed small (~4 ms) while the user-visible
+    // stall was clearly hundreds of ms AND the title bar stopped updating
+    // (confirming the main thread is genuinely blocked — not just buffered
+    // stdout).  The stall must therefore live in one of these four zones:
+    //   * the breakdown-print block itself (fputs to Windows console can stall)
+    //   * SDL_Delay (Windows scheduler hitch, DWM composition pressure)
+    //   * SDL_GetWindowSize + depth-texture resize (end-of-loop, untimed)
+    //   * full-iteration dt (catches OS preemption between frames)
+    float timePrintMs   = 0.0f;   // time in the breakdown-print + title-set block
+    float timeSleepMs   = 0.0f;   // actual time inside SDL_Delay (vs requested)
+    float timeLoopEndMs = 0.0f;   // SDL_GetWindowSize + updateDepthTextureUponWindowResize
+    float dtMs          = 0.0f;   // full loop-iteration wall-clock (frameStart[N]-frameStart[N-1])
+
     // Acquire sub-phases — timeAcquireMs = timeAcqCmdMs + timeAcqSwapMs.
     // Splits "GPU backpressure" into (a) command-buffer acquire, which
     // rarely blocks, and (b) swapchain acquire, which does block on MAILBOX
