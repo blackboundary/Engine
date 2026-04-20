@@ -26,7 +26,6 @@
 #include "pr_chunk.h"
 #include "pr_worker.h"
 #include "pr_render.h"
-#include "pr_atmos.h"
 #include "pr_config.h"
 
 #include <SDL3/SDL.h>
@@ -121,9 +120,6 @@ int main(int, char**)
 
     if (!initRender())
         std::fprintf(stderr, "initRender failed: mesh pool could not be created.\n");
-
-    if (!initAtmos(swapFormat))
-        std::fprintf(stderr, "initAtmos failed: sky/terrain atmosphere disabled.\n");
 
     // Create depth texture
     {
@@ -364,17 +360,13 @@ int main(int, char**)
         { std::fprintf(stderr, "SDL_AcquireGPUSwapchainTexture failed: %s\n", SDL_GetError()); SDL_CancelGPUCommandBuffer(cmd); break; }
         if (!swap) { SDL_SubmitGPUCommandBuffer(cmd); continue; }
 
-        // Build per-frame atmosphere LUTs (sky-view + aerial-perspective).
-        // Must run OUTSIDE the render pass and BEFORE any draw that samples
-        // them, since SDL3 GPU requires pass balance.
-        {
-            float aspect = static_cast<float>(SCREEN_WIDTH) / static_cast<float>(SCREEN_HEIGHT);
-            atmosUpdatePerFrame(cmd, aspect, ctx);
-        }
-
         SDL_GPUColorTargetInfo colorTarget{};
         colorTarget.texture = swap;
-        colorTarget.clear_color = {0.02f, 0.04f, 0.08f, 1.0f};
+        // Deep-space black — the sky pass (drawSky) paints atmosphere on top
+        // of any pixel that keeps the cleared far-plane depth.  Pixels not
+        // covered by the atmosphere (e.g. camera facing away from the planet
+        // in space) remain black, representing empty space.
+        colorTarget.clear_color = {0.0f, 0.0f, 0.0f, 1.0f};
         colorTarget.load_op = SDL_GPU_LOADOP_CLEAR;
         colorTarget.store_op = SDL_GPU_STOREOP_STORE;
 
@@ -392,8 +384,13 @@ int main(int, char**)
         {
             ScopedTimer _t(&g_frameStats.timeDrawMs);
             float aspect = static_cast<float>(SCREEN_WIDTH) / static_cast<float>(SCREEN_HEIGHT);
+            // Push the per-frame atmosphere UBO once; both terrain and sky
+            // fragment shaders read it at set=3 binding=0.
+            pushAtmosphereUBO(cmd, ctx);
             drawPlanet(pass, cmd, aspect, ctx);
             drawPlayer(pass, cmd, aspect, ctx);
+            // Full-screen sky pass runs last so it fills any pixels the
+            // terrain didn't cover (depth compare GREATER_OR_EQUAL with z=0).
             drawSky(pass, cmd, aspect, ctx);
         }
 
@@ -525,7 +522,6 @@ int main(int, char**)
     }
 
     stopMeshWorker();
-    destroyAtmos();
     destroyRender();
     if (g_gpu.depthTexture) SDL_ReleaseGPUTexture(g_gpu.device, g_gpu.depthTexture);
     if (g_gpu.fillPipeline) SDL_ReleaseGPUGraphicsPipeline(g_gpu.device, g_gpu.fillPipeline);

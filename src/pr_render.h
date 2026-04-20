@@ -41,6 +41,26 @@ struct ChunkUBO {
     float offset[4];     // xyz = gridOffset(chunkCenter, cameraPos), w = unused
 };
 
+// ── Sky vertex uniform (pushed once per frame before the sky draw) ──────────
+// Camera basis pre-scaled by tan(halfFov) so the sky vertex shader can
+// reconstruct world-space ray directions without additional math.
+struct SkyVertUBO {
+    float camRightTan[4]; // xyz = right * aspect * tan(fov/2), w = 0
+    float camUpTan[4];    // xyz = up * tan(fov/2),             w = 0
+    float camFwd[4];      // xyz = fwd (unit),                  w = 0
+};
+
+// ── Atmosphere uniform (fragment shader, set=3 binding=0) ───────────────────
+// Shared by the terrain and sky fragment shaders so both use identical
+// Rayleigh/Mie parameters — essential for seamless horizons.
+struct AtmosUBO {
+    float camPlanet[4];    // xyz = camera pos relative to planet centre, w = 0
+    float sunDir[4];       // xyz = sun direction (unit),  w = sun intensity
+    float planetParams[4]; // x = planetR, y = atmosTopR, z = rayleighH, w = mieH
+    float rayleighBeta[4]; // xyz = Rayleigh β₀ per metre, w = Mie β₀ per metre
+    float mieParams[4];    // x = mie g, y = exposure, z = viewSamples, w = lightSamples
+};
+
 // ── Per-frame stats ──────────────────────────────────────────────────────────
 struct FrameStats {
     int   drawCalls    = 0;
@@ -64,6 +84,7 @@ struct RenderGPUState {
     SDL_GPUGraphicsPipeline*  fillPipeline = nullptr;
     SDL_GPUGraphicsPipeline*  wirePipeline = nullptr;
     SDL_GPUGraphicsPipeline*  pipeline     = nullptr;
+    SDL_GPUGraphicsPipeline*  skyPipeline  = nullptr;  // atmosphere full-screen pass
     SDL_GPUTexture*           depthTexture = nullptr;
 };
 extern RenderGPUState g_gpu;
@@ -120,6 +141,16 @@ void drawChunk(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, float aspect,
 void drawPlanet(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, float aspect, const FrameContext& ctx);
 void drawPlayer(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, float aspect, const FrameContext& ctx);
 
+// Push the per-frame AtmosUBO (fragment, set=3 binding=0) so both terrain and
+// sky fragment shaders see a consistent atmosphere state for this frame.
+// Must be called inside an active command buffer, before drawPlanet / drawSky.
+void pushAtmosphereUBO(SDL_GPUCommandBuffer* cmd, const FrameContext& ctx);
+
+// Full-screen sky (atmospheric scattering) pass.  Runs after drawPlanet using
+// GREATER_OR_EQUAL depth compare with depth-write disabled, so it only fills
+// pixels where no terrain was drawn.
+void drawSky(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, float aspect, const FrameContext& ctx);
+
 // ── Init / destroy ────────────────────────────────────────────────────────────
 void initPlayer();
 void resetPlayer();  // free player mesh GPU resources
@@ -129,8 +160,7 @@ bool initRender();
 void destroyRender();
 
 // ── GPU setup ────────────────────────────────────────────────────────────────
-SDL_GPUShader* loadShader(const char* path, SDL_GPUShaderStage stage,
-                          Uint32 numUniformBuffers = 0, Uint32 numSamplers = 0);
+SDL_GPUShader* loadShader(const char* path, SDL_GPUShaderStage stage, Uint32 numUniformBuffers = 0);
 bool createPipelines(SDL_GPUTextureFormat format);
 void updateDepthTextureUponWindowResize(SDL_GPUTexture** depthTexture, SDL_GPUDevice* device, bool windowSizeChanged);
 

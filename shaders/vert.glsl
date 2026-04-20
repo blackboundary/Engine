@@ -1,5 +1,5 @@
 // ============================================================================
-// Vertex Shader — Camera-relative rendering with split UBO + aerial perspective
+// Vertex Shader — Camera-relative rendering with split UBO
 // ============================================================================
 //
 // INPUT
@@ -15,9 +15,10 @@
 // This avoids baking the translation into the VP matrix, allowing the VP
 // to be shared across all chunks in the same frame.
 //
-// AERIAL PERSPECTIVE
-//   Emits screen-space UV + linear camera distance so the fragment shader
-//   can sample the per-frame 3D aerial-perspective LUT with a single fetch.
+// OUTPUTS
+//   fragNormal, fragSunDir, fragBaseColor, fragElevation, fragRadialUp — as before.
+//   fragViewRay — camera-relative position of the vertex, used by the fragment
+//                 shader to ray-march aerial perspective through the atmosphere.
 // ============================================================================
 
 #version 450
@@ -44,8 +45,7 @@ layout(location = 1) flat out vec3 fragSunDir;
 layout(location = 2) flat out vec4 fragBaseColor;
 layout(location = 3) out float fragElevation;
 layout(location = 4) out vec3 fragRadialUp;
-layout(location = 5) out vec2 fragScreenUV;     // 0..1 screen-space, matches aerial LUT
-layout(location = 6) out float fragCamDist;     // metres from camera to this vertex
+layout(location = 5) out vec3 fragViewRay;  // world-space position relative to the camera
 
 void main()
 {
@@ -55,14 +55,8 @@ void main()
     fragElevation = inElevation;
     fragRadialUp  = inRadialUp;
 
-    // Camera-relative world position.
+    // Translate vertex by chunk offset, then apply rotation-only VP
     vec3 worldPos = inPos + chunkOffset.xyz;
-    fragCamDist   = length(worldPos);
-
+    fragViewRay   = worldPos;
     gl_Position   = viewProj * vec4(worldPos, 1.0);
-
-    // Screen UV for aerial-perspective LUT sampling.  Uses the same
-    // (ndc * 0.5 + 0.5) convention as the compute shaders.
-    vec2 ndc      = gl_Position.xy / gl_Position.w;
-    fragScreenUV  = ndc * 0.5 + 0.5;
 }
