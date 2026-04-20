@@ -113,10 +113,17 @@ void buildCameraRelativeMVP(float* m, float aspect,
 
 // ── Chunk draw ────────────────────────────────────────────────────────────────
 void drawChunk(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, float aspect, Chunk* c, const FrameContext& ctx) {
-    {
-        AABB box = chunkAABB(c);
-        if (!isChunkVisible(c, box, ctx)) { g_frameStats.cullCount++; return; }
+    // Visibility cache is populated by update() earlier in the frame.  Fall
+    // back to computing on the spot only if the cache is not yet valid
+    // (first frame after construction, before update() has touched this chunk).
+    bool visible;
+    if (c->visibilityCached) {
+        visible = c->cachedVisible;
+    } else {
+        if (!c->aabbCached) { c->cachedAABB = chunkAABB(c); c->aabbCached = true; }
+        visible = isChunkVisible(c, c->cachedAABB, ctx);
     }
+    if (!visible) { g_frameStats.cullCount++; return; }
     if (!c->isLeaf) {
         for (int i = 0; i < 4; i++) drawChunk(pass, cmd, aspect, c->children[i], ctx);
         return;

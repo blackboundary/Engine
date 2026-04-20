@@ -423,10 +423,28 @@ static void sortChildrenByDistance(Chunk* children[4], int order[4], const Frame
 
 // ── Recursive LOD update ─────────────────────────────────────────────────────
 void update(Chunk* c, const FrameContext& ctx) {
-    AABB box = chunkAABB(c);
-    bool visible = isChunkVisible(c, box, ctx);
+    // AABB is immutable for a given Chunk — compute it exactly once per chunk
+    // lifetime.  This is the hot cost at high altitude where most of the tree
+    // is visible and update() is called on thousands of nodes per frame.
+    if (!c->aabbCached) {
+        c->cachedAABB  = chunkAABB(c);
+        c->aabbCached  = true;
+    }
+    // Visibility does depend on the frame's camera/frustum, so it is
+    // recomputed each time update() visits this chunk.
+    c->cachedVisible    = isChunkVisible(c, c->cachedAABB, ctx);
+    c->visibilityCached = true;
+    const bool visible  = c->cachedVisible;
 
-    if (shouldSplit(c, ctx) && visible) {
+    // Compute the screen-space fraction once per node and derive both split
+    // and merge decisions from it, rather than calling chunkScreenFraction
+    // twice via shouldSplit() + shouldMerge().
+    const float frac        = chunkScreenFraction(c, ctx);
+    const float splitThresh = splitThreshold(c->level);
+    const bool  doSplit     = frac > splitThresh && c->level < MAX_LEVEL;
+    const bool  doMerge     = frac < splitThresh / MERGE_HYSTERESIS || c->level >= MAX_LEVEL;
+
+    if (doSplit && visible) {
         if (c->isLeaf && !c->pendingSplit) {
             if (SDL_GetPerformanceCounter() >= ctx.splitDeadline) return;
             if (g_splitsThisFrame >= g_splitsCapThisFrame) return;
@@ -440,7 +458,7 @@ void update(Chunk* c, const FrameContext& ctx) {
         }
     } else if (c->isLeaf) {
         if (c->pendingSplit && !visible) merge(c);
-    } else if (shouldMerge(c, ctx)) {
+    } else if (doMerge) {
         merge(c);
     } else if (!visible) {
         // Chunk not visible — preserve subtree (don't merge, don't recurse)
