@@ -47,13 +47,14 @@ struct AtmosUBO {
     float mieParams[4];      // x=g, y=exposure, z=sunIntensity, w=aerialMaxDist
 };
 
-// ── Sky fragment UBO (16 × 4 = 80 bytes, 5 vec4s) ────────────────────────────
+// ── Sky fragment UBO (6 × vec4 = 96 bytes) ───────────────────────────────────
 struct SkyFragUBO {
     float camRight[4];
     float camUp[4];
     float camFwd[4];
     float sunDir[4];
     float sunAndExposure[4]; // x=cos(angularRadius), y=exposure, z=sunIntensity
+    float camPlanet[4];      // xyz = camera pos in planet frame, w = Rp
 };
 
 // ── Aerial fragment UBO (1 vec4) ─────────────────────────────────────────────

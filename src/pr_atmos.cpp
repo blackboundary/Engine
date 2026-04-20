@@ -367,11 +367,13 @@ void atmosUpdatePerFrame(SDL_GPUCommandBuffer* cmd, float aspect, const FrameCon
             tb.sampler = g_atmos.sampler;
             SDL_BindGPUComputeSamplers(pass, 0, &tb, 1);
             SDL_PushGPUComputeUniformData(cmd, 0, &u, sizeof(u));
-            // Dispatch one workgroup per tile; z dimension = full depth
-            // (local_size_z = 1 in the shader).
+            // One workgroup per 8×8 tile of columns.  Each thread marches
+            // one (x,y) ray and writes every z-slice from the same prefix-sum,
+            // so all slices share a consistent step size (eliminates the
+            // slice-banding "inner circles" on the halo).
             Uint32 gx = (Uint32)((LUT_AERIAL_W + 7) / 8);
             Uint32 gy = (Uint32)((LUT_AERIAL_H + 7) / 8);
-            Uint32 gz = (Uint32)LUT_AERIAL_D;
+            Uint32 gz = 1u;
             SDL_DispatchGPUCompute(pass, gx, gy, gz);
             SDL_EndGPUComputePass(pass);
         }
@@ -427,6 +429,15 @@ void drawSky(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, float aspect, c
     sp.sunAndExposure[1] = ATMOSPHERE_EXPOSURE;
     sp.sunAndExposure[2] = SUN_INTENSITY;
     sp.sunAndExposure[3] = 0.0f;
+
+    // Pass the planet-frame camera position so the fragment shader can rebuild
+    // the same planet-local frame the sky-view LUT builder used.  w = Rp so
+    // the shader does not need the full planet params UBO.
+    Vec3 camP = cameraPlanetPos(ctx);
+    sp.camPlanet[0] = camP.x;
+    sp.camPlanet[1] = camP.y;
+    sp.camPlanet[2] = camP.z;
+    sp.camPlanet[3] = PLANET_RADIUS;
 
     SDL_PushGPUFragmentUniformData(cmd, 0, &sp, sizeof(sp));
 
