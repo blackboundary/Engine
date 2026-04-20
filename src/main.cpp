@@ -183,11 +183,53 @@ int main(int argc, char** argv)
         std::fflush(g_metricsFile);
     }
 
-    // Latency tuning.  Default SDL3 GPU state is VSYNC + 2 frames-in-flight,
-    // which puts a ~2-VBlank floor under input-to-display latency (~33 ms at
-    // 60 Hz).  Prefer MAILBOX (present-latest, no tear) when the driver
-    // supports it; fall back to VSYNC (always supported) so this is safe on
-    // any platform.
+    // Present-mode tuning.
+    //
+    // PR #8 flipped the swapchain from VSYNC (default) to MAILBOX to minimise
+    // input-to-display latency.  MAILBOX means "present-latest, no tear":
+    // the GPU is free to keep producing frames, and every VBlank whichever
+    // frame is most recently finished gets presented.  Any frames finished
+    // between VBlanks are *silently dropped*.
+    //
+    // That silent-drop behaviour is the prime suspect for the user-visible
+    // stutter that all 27 prior PRs have failed to kill:
+    //   * peak dt never exceeds ~18 ms (one vsync) in any PR#26/#27 run.
+    //   * peak wall max is ~14 ms.
+    //   * No CPU-side timer in the G-loop diagnostic (PR #25) shows a stall.
+    //   * Yet the user reports consistent "feels-like-a-frame-drop" stutter
+    //     near the surface, where the GPU has the heaviest work (many top-LOD
+    //     chunks visible, heavier fragment work, more draws).
+    // Under MAILBOX, a single GPU frame that overruns the VBlank (17+ ms on
+    // a 60 Hz display) causes the previous image to be shown for two VBlanks
+    // in a row, then the queue catches up — exactly the visual signature of
+    // "frame drop".  None of our CPU timers can see this: submit returns, the
+    // fence clears, dt stays at ~17 ms, and only the monitor knows a frame
+    // was repeated.
+    //
+    // Switch to VSYNC (FIFO): the swapchain *blocks* on VBlank.  If the GPU
+    // overruns a frame, `SDL_AcquireGPUSwapchainTexture` stalls the CPU on
+    // the next frame instead of silently dropping — which means peak acq
+    // will spike on exactly the frames where MAILBOX used to drop, and we
+    // finally have a direct CPU-visible measurement of the visible stall.
+    //
+    // Trade-off: up to one VBlank of additional input latency (~16.67 ms at
+    // 60 Hz).  Worth it to fix stutter; latency was the entire reason for
+    // MAILBOX, but MAILBOX is unusable if it's causing the stutter.
+    //
+    // If VSYNC fixes the stutter → MAILBOX was the culprit, keep VSYNC.
+    // If VSYNC makes peak acq spike but stutter remains → the GPU is genuinely
+    //   overrunning VBlank; fix is to reduce per-frame GPU cost (draw-call
+    //   consolidation, simpler shaders near-surface, mesh LOD tightening).
+    // If VSYNC stutter is unchanged AND peak acq stays quiet → stutter is not
+    //   present-side; look at DWM composition / compositor sync.
+    if (SDL_WindowSupportsGPUPresentMode(g_gpu.device, window, SDL_GPU_PRESENTMODE_VSYNC)) {
+        if (!SDL_SetGPUSwapchainParameters(g_gpu.device, window,
+                                           SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
+                                           SDL_GPU_PRESENTMODE_VSYNC)) {
+            std::fprintf(stderr, "SDL_SetGPUSwapchainParameters(VSYNC) failed: %s — using default\n",
+                         SDL_GetError());
+        }
+    }
     //
     // frames-in-flight history:
     //   PR #8 set this to 1 to minimize F1-to-screen latency.
@@ -205,20 +247,8 @@ int main(int argc, char** argv)
     //   consistent with frames-in-flight=2 either exhausting the command
     //   buffer pool or moving the back-pressure from submit-fence onto
     //   SDL_AcquireGPU* calls themselves.
-    //   REVERT (this branch): flip back to 1 to A/B test whether G2 is
-    //   the cause of the 134 ms acquire stall.  Expectation: if the acquire
-    //   stall disappears, G2 caused it and the real fix has to keep
-    //   frames-in-flight at 1 while solving submit-fence differently
-    //   (e.g. smaller draw lists, cmd-buffer reuse, or present-mode tuning).
-    //   Diagnostic-only; if the regression is unrelated, we ship G2 back.
-    if (SDL_WindowSupportsGPUPresentMode(g_gpu.device, window, SDL_GPU_PRESENTMODE_MAILBOX)) {
-        if (!SDL_SetGPUSwapchainParameters(g_gpu.device, window,
-                                           SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
-                                           SDL_GPU_PRESENTMODE_MAILBOX)) {
-            std::fprintf(stderr, "SDL_SetGPUSwapchainParameters(MAILBOX) failed: %s — staying on VSYNC\n",
-                         SDL_GetError());
-        }
-    }
+    //   PR #26 reverted G2.  That collapsed peak acq/other metrics but did
+    //   not fix the user-visible stutter — hence the present-mode flip.
     if (!SDL_SetGPUAllowedFramesInFlight(g_gpu.device, 1)) {
         std::fprintf(stderr, "SDL_SetGPUAllowedFramesInFlight(1) failed: %s — using default\n",
                      SDL_GetError());
