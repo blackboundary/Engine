@@ -584,7 +584,14 @@ int main(int, char**)
             pollSplitResults();
         }
 
-        bool const windowSizeChanged = SDL_GetWindowSize(window, &SCREEN_WIDTH, &SCREEN_HEIGHT);
+        // SDL_GetWindowSize returns a bool *success* status, not a *changed*
+        // signal — using its return value as the resize flag (as we did
+        // previously) recreates the depth texture on every successful call,
+        // i.e. every frame.  Compute the actual delta against the cached
+        // dimensions instead.
+        int const prevW = SCREEN_WIDTH, prevH = SCREEN_HEIGHT;
+        SDL_GetWindowSize(window, &SCREEN_WIDTH, &SCREEN_HEIGHT);
+        bool const windowSizeChanged = (SCREEN_WIDTH != prevW) || (SCREEN_HEIGHT != prevH);
         updateDepthTextureUponWindowResize(&g_gpu.depthTexture, g_gpu.device, windowSizeChanged);
         if (!g_gpu.depthTexture) { std::fprintf(stderr, "Depth texture lost after resize: %s\n", SDL_GetError()); break; }
     }

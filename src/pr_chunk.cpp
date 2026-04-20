@@ -371,8 +371,12 @@ static void releaseMeshBuffers(Chunk* c) {
 void freeChunkSubtree(Chunk* c) {
     if (!c) return;
     if (c->pendingSplit) {
-        g_validSplitParents.erase(c);
-        c->pendingSplit = false;
+        // Cancel the in-flight worker split by removing its gen from the
+        // validity set.  pollSplitResults will then discard the result when
+        // it arrives, without ever touching this (deleted) Chunk*.
+        g_validSplitGens.erase(c->pendingSplitGen);
+        c->pendingSplit    = false;
+        c->pendingSplitGen = 0;
     }
     if (!c->isLeaf)
         for (int i = 0; i < 4; i++) { freeChunkSubtree(c->children[i]); c->children[i] = nullptr; }
@@ -384,8 +388,11 @@ void freeChunkSubtree(Chunk* c) {
 // Parent keeps its own mesh (drawn until split completes later).
 void merge(Chunk* c) {
     if (c->pendingSplit) {
-        g_validSplitParents.erase(c);  // remove from validity set
-        c->pendingSplit = false;
+        // Cancel the in-flight split by removing its gen from the validity
+        // set.  The stale result will be discarded on arrival.
+        g_validSplitGens.erase(c->pendingSplitGen);
+        c->pendingSplit    = false;
+        c->pendingSplitGen = 0;
         return;  // no children yet — just cancel the request
     }
     for (int i = 0; i < 4; i++) {
