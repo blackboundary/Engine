@@ -30,21 +30,6 @@ inline constexpr float SUN_INTENSITY            = 22.0f;
 inline constexpr int   ATMOSPHERE_VIEW_SAMPLES  = 16;            // primary ray samples
 inline constexpr int   ATMOSPHERE_LIGHT_SAMPLES = 8;             // secondary (sun) samples
 inline constexpr int   MAX_SPLITS_PER_FRAME = 16;        // max background splits queued
-// Upper bound on number of parent meshes uploaded per call to pollSplitResults.
-// Each parent produces 4 child meshes, so the per-frame upload work is bounded
-// at 4*MAX_UPLOADS_PER_FRAME = 32 transfer-buffer fills + pool allocations.
-// If the result queue has more pending parents than this, the tail stays queued
-// and is drained over subsequent frames.  Prevents single-frame stalls when
-// workers produce results faster than the main thread can upload (observed
-// during rapid descent into high-LOD near-surface flight).
-inline constexpr int   MAX_UPLOADS_PER_FRAME = 8;        // cap on parent meshes uploaded per frame
-// Cap on number of Chunk* `delete` calls processed per frame from the
-// deferred-deletion queue.  merge() / freeChunkSubtree() enqueue chunks
-// (releasing their mesh-pool slots immediately so the pool stays available)
-// and processDeferredDeletions(MAX_DELETIONS_PER_FRAME) actually deletes
-// them across subsequent frames.  Bounds peak merge-cascade cost during
-// rapid LOD churn (mouse-look near surface at top LOD).
-inline constexpr int   MAX_DELETIONS_PER_FRAME = 32;     // cap on chunk deletes per frame
 inline constexpr int   NUM_MESH_WORKERS     = 8;         // background mesh gen threads
 inline constexpr float SUN_ORBIT_SPEED      = 0.6f;
 inline constexpr float CAMERA_SPEED        = 100.0f;  
@@ -63,11 +48,3 @@ inline constexpr uint32_t CHUNK_IDX_COUNT  = GRID*GRID*6 + 4*GRID*6;           /
 inline constexpr uint32_t POOL_MAX_CHUNKS   = 4096;        // max number of chunks in the pool at once
 inline constexpr uint32_t POOL_MAX_VERTICES = POOL_MAX_CHUNKS * CHUNK_VERT_COUNT;
 inline constexpr uint32_t POOL_MAX_INDICES  = POOL_MAX_CHUNKS * CHUNK_IDX_COUNT;
-
-// ── Upload staging ring ──────────────────────────────────────────────────────
-// Persistent pair of SDL_GPUTransferBuffers reused every frame for batched
-// mesh uploads in pollSplitResults.  Sized to hold the worst-case per-frame
-// batch; batches larger than this split into multiple sub-batches on the same
-// command buffer.  At MAX_SPLITS_PER_FRAME=16 a single frame can ingest
-// 16*4 = 64 child meshes, so 128 is 2× headroom.
-inline constexpr uint32_t UPLOAD_RING_CHUNKS = 128;

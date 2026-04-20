@@ -67,122 +67,14 @@ struct FrameStats {
     int   triCount     = 0;
     int   cullCount    = 0;
     int   maxLOD       = 0;
-    float timeUpdateMs  = 0.0f;
-    float timeDrawMs    = 0.0f;
-    float timeSubmitMs  = 0.0f;
-    float timeUploadMs  = 0.0f;
-    float timeAcquireMs = 0.0f;   // SDL_AcquireGPU* wait (GPU backpressure)
-    float timeWallMs    = 0.0f;   // full CPU wall-clock time for the frame
-
-    // Diagnostic timers for previously-untimed zones between frames.  Added
-    // because peak wall (wall) max stayed small (~4 ms) while the user-visible
-    // stall was clearly hundreds of ms AND the title bar stopped updating
-    // (confirming the main thread is genuinely blocked — not just buffered
-    // stdout).  The stall must therefore live in one of these four zones:
-    //   * the breakdown-print block itself (fputs to Windows console can stall)
-    //   * SDL_Delay (Windows scheduler hitch, DWM composition pressure)
-    //   * SDL_GetWindowSize + depth-texture resize (end-of-loop, untimed)
-    //   * full-iteration dt (catches OS preemption between frames)
-    float timePrintMs   = 0.0f;   // time in the breakdown-print + title-set block
-    float timeSleepMs   = 0.0f;   // actual time inside SDL_Delay (vs requested)
-    float timeLoopEndMs = 0.0f;   // SDL_GetWindowSize + updateDepthTextureUponWindowResize
-    float dtMs          = 0.0f;   // full loop-iteration wall-clock (frameStart[N]-frameStart[N-1])
-
-    // Acquire sub-phases — timeAcquireMs = timeAcqCmdMs + timeAcqSwapMs.
-    // Splits "GPU backpressure" into (a) command-buffer acquire, which
-    // rarely blocks, and (b) swapchain acquire, which does block on MAILBOX
-    // when the GPU hasn't released a back buffer yet.
-    float timeAcqCmdMs   = 0.0f;
-    float timeAcqSwapMs  = 0.0f;
-
-    // Upload sub-phases — timeUploadMs covers all of pollSplitResults; these
-    // break it into the four SDL-facing calls so spikes can be attributed:
-    //   uplAcq     : SDL_AcquireGPUCommandBuffer for the upload cmd buffer
-    //   uplAlloc   : per-child g_meshPool.alloc loop (can contend on mutex)
-    //   uplStage   : uploadMeshBatchStaged (map + memcpy + SDL_UploadToGPUBuffer)
-    //   uplSubmit  : SDL_SubmitGPUCommandBuffer for the upload cmd buffer
-    float timeUplAcqMs    = 0.0f;
-    float timeUplAllocMs  = 0.0f;
-    float timeUplStageMs  = 0.0f;
-    float timeUplSubmitMs = 0.0f;
-
-    // Upload counters — number of meshes and bytes moved through the
-    // staging ring this frame.  A spike in peak upl correlated with high
-    // byte counts points at driver-side copy throughput; correlated with
-    // low counts points at an SDL/driver stall (fence wait, heap wait, etc.).
-    int   uploadParentCount = 0;   // number of parent meshes uploaded
-    int   uploadChildCount  = 0;   // number of child meshes uploaded (= 4 * parents)
-    uint32_t uploadBytes     = 0;   // total bytes staged (vertex + index)
-
-    // Accumulating this-frame counters — merge() / freeChunkSubtree() add
-    // to these from pr_chunk.cpp.  Zeroed at top of each frame, not inside
-    // reset() (reset() is called before timers that must survive into the
-    // next frame for LOD-budget calculation).
-    float timeMergeMs       = 0.0f;  // sum of all merge() calls this frame
-    int   mergeCount        = 0;     // number of merge() invocations this frame
-    int   freedChunkCount   = 0;     // total chunks pushed to deferred-deletion queue this frame
-
-    // Deferred-deletion stats (filled in by processDeferredDeletions).
-    int   deletionsThisFrame = 0;    // chunks actually deleted this frame
-    int   deletionQueueDepth = 0;    // chunks still queued for deletion at end of frame
-    // Wall-clock time spent inside processDeferredDeletions this frame.
-    // Deliberately NOT folded into timeUpdateMs: LOD churn under rapid
-    // mouse-look produces deletion bursts whose CRT heap-free cost was
-    // previously invisible because it landed in the untimed 'rest' residual
-    // of update().  Separating it out gives a clean per-phase number.
-    float timeDeletionsMs    = 0.0f;
-
-    // LOD update() sub-phase breakdown — wired inside pr_chunk.cpp
-    // update().  Accumulated across all recursive calls this frame;
-    // timeUpdateMs covers the same window, so (timeUpdateMs - updVisMs -
-    // updFracMs - timeMergeMs) is the residual: recursion + sorting + AABB
-    // cache + decision branches + requestSplit.
-    float updVisMs          = 0.0f;  // time in isChunkVisible() (SAT + near-guard + horizon)
-    float updFracMs         = 0.0f;  // time in chunkScreenFraction() (math + altitude boost)
-    int   updVisits         = 0;     // number of update() invocations (live chunk count)
-
-    // Sub-breakdown of the 'rest' residual (= timeUpdateMs - updVisMs -
-    // updFracMs - timeMergeMs).  Wired in pr_chunk.cpp update().  Captures
-    // the two identifiable sub-phases inside the residual so we can tell
-    // apart LOD decision churn (requestSplit calls) from traversal
-    // overhead (child-sort + recursion).  The true 'other' residual is
-    // whatever is left after subtracting reqSplit + sort.
-    float updReqSplitMs     = 0.0f;  // time inside requestSplit() calls this frame
-    int   updReqSplitCount  = 0;     // number of requestSplit() calls this frame
-    float updSortMs         = 0.0f;  // time inside sortChildrenByDistance() calls this frame
-
-    // Worker-queue snapshot (filled in from workerGetStats() near end of frame).
-    int   queuePending      = 0;     // request queue size (worker input)
-    int   queueReady        = 0;     // result queue size (awaiting upload)
-    int   queueUploaded     = 0;     // parent meshes uploaded this frame
+    float timeUpdateMs = 0.0f;
+    float timeDrawMs   = 0.0f;
+    float timeSubmitMs = 0.0f;
+    float timeUploadMs = 0.0f;
 
     // Resets per-frame counters only. Timer fields (timeUpdateMs etc.) are NOT
     // reset — they persist as previous-frame measurements used by the LOD budget.
     void reset() { drawCalls = triCount = cullCount = maxLOD = 0; }
-
-    // Zero the merge/free/queue counters at the start of a frame.  Kept
-    // separate from reset() because reset() is called before timeUpdateMs
-    // needs to survive into the next frame.
-    void resetFrameCounters() {
-        timeMergeMs = 0.0f;
-        mergeCount = freedChunkCount = 0;
-        deletionsThisFrame = deletionQueueDepth = 0;
-        timeDeletionsMs = 0.0f;
-        updVisMs = updFracMs = 0.0f;
-        updVisits = 0;
-        updReqSplitMs = updSortMs = 0.0f;
-        updReqSplitCount = 0;
-        queuePending = queueReady = queueUploaded = 0;
-        timeAcqCmdMs = timeAcqSwapMs = 0.0f;
-        // Upload sub-phase fields (timeUplAcqMs / …StageMs / …SubmitMs /
-        // uploadParentCount / uploadChildCount / uploadBytes) are NOT reset
-        // here: pollSplitResults runs AFTER the peak-tracking + breakdown
-        // printout for this frame, so the current-frame breakdown reads
-        // values set by the *previous* frame's pollSplitResults (same
-        // convention as timeUploadMs).  Zeroing those fields is done at
-        // the top of pollSplitResults itself, which correctly covers both
-        // the 'did real work' and 'early-return' paths.
-    }
 };
 extern FrameStats g_frameStats;
 

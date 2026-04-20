@@ -31,10 +31,6 @@
 #include <SDL3/SDL.h>
 #include <cassert>
 #include <algorithm>
-#include <vector>
-#include <mutex>
-#include <atomic>
-#include <new>
 
 extern Vec3 planetCenter;
 
@@ -67,106 +63,6 @@ static int g_splitsCapThisFrame = 16;
 
 // Planet roots
 std::vector<Chunk*> roots;
-
-// ── Chunk slab allocator ─────────────────────────────────────────────────────
-// Fixed-capacity pre-allocated pool.  16384 slots covers observed peak live
-// chunks (~2k under rapid mouse-look at top LOD) with ~8× headroom.  At
-// sizeof(Chunk) ~ 300 bytes the slab is ~5 MB.  See pr_chunk.h for design
-// notes and thread-safety guarantees.
-static constexpr int CHUNK_POOL_CAPACITY = 16384;
-
-// Aligned raw storage: we placement-new Chunk into each slot on alloc and
-// call the destructor on free.  Zero-initialised by the loader (BSS).
-alignas(Chunk) static unsigned char g_chunkSlabStorage[sizeof(Chunk) * CHUNK_POOL_CAPACITY];
-static Chunk* const g_chunkSlab      = reinterpret_cast<Chunk*>(g_chunkSlabStorage);
-static Chunk* const g_chunkSlabEnd   = g_chunkSlab + CHUNK_POOL_CAPACITY;
-
-// Freelist and its guard.  Contention between 8 workers + main thread is
-// bounded: allocChunk / freeChunk hold the mutex only to pop/push a pointer.
-static std::vector<Chunk*> g_chunkFreeList;
-static std::mutex          g_chunkAllocMutex;
-static bool                g_chunkAllocInited = false;
-
-// Diagnostics — atomics so getters don't need the mutex.
-static std::atomic<int> g_chunkPoolInUse{0};
-static std::atomic<int> g_chunkPoolHighWater{0};
-static std::atomic<int> g_chunkHeapFallbackCount{0};
-
-void initChunkAllocator() {
-    if (g_chunkAllocInited) return;
-    g_chunkFreeList.reserve(CHUNK_POOL_CAPACITY);
-    // Push back-to-front so the first alloc pops slot[0] (better cache
-    // locality for the first live chunks).
-    for (int i = CHUNK_POOL_CAPACITY - 1; i >= 0; i--) {
-        g_chunkFreeList.push_back(&g_chunkSlab[i]);
-    }
-    g_chunkAllocInited = true;
-}
-
-void destroyChunkAllocator() {
-    // Anything still in the freelist has already had its destructor run
-    // on freeChunk().  Anything outside the freelist is a live chunk that
-    // the caller failed to free — leaks are reported by the slab high-water
-    // vs in-use counters.  Nothing to physically delete (slab is static
-    // storage); just reset bookkeeping.
-    std::lock_guard<std::mutex> lk(g_chunkAllocMutex);
-    g_chunkFreeList.clear();
-    g_chunkAllocInited = false;
-}
-
-Chunk* allocChunk(float u0, float v0, float u1, float v1, int level, Face face) {
-    Chunk* c = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(g_chunkAllocMutex);
-        if (!g_chunkFreeList.empty()) {
-            c = g_chunkFreeList.back();
-            g_chunkFreeList.pop_back();
-        }
-    }
-    if (c == nullptr) {
-        // Pool exhausted — fall back to CRT heap to keep the frame alive.
-        // Log exactly once to flag the condition; repeated fallbacks are
-        // silent to avoid console spam.
-        int prev = g_chunkHeapFallbackCount.fetch_add(1, std::memory_order_relaxed);
-        if (prev == 0) {
-            SDL_Log("Chunk pool exhausted (cap=%d); falling back to CRT heap.  "
-                    "Raise CHUNK_POOL_CAPACITY if this warning appears often.",
-                    CHUNK_POOL_CAPACITY);
-        }
-        return new Chunk(u0, v0, u1, v1, level, face);
-    }
-    // Track in-use + high-water.  Monotonic; freeChunk decrements in-use.
-    int inUse = g_chunkPoolInUse.fetch_add(1, std::memory_order_relaxed) + 1;
-    int hw    = g_chunkPoolHighWater.load(std::memory_order_relaxed);
-    while (inUse > hw &&
-           !g_chunkPoolHighWater.compare_exchange_weak(hw, inUse,
-                                                       std::memory_order_relaxed)) {
-        // loop: hw has been updated by the failed CAS
-    }
-    return ::new (static_cast<void*>(c)) Chunk(u0, v0, u1, v1, level, face);
-}
-
-void freeChunk(Chunk* c) {
-    if (!c) return;
-    if (c >= g_chunkSlab && c < g_chunkSlabEnd) {
-        // Slab-owned.  Run destructor (Chunk contains std::vector members
-        // via Mesh; must destroy or leak), then push back onto the freelist.
-        c->~Chunk();
-        {
-            std::lock_guard<std::mutex> lk(g_chunkAllocMutex);
-            g_chunkFreeList.push_back(c);
-        }
-        g_chunkPoolInUse.fetch_sub(1, std::memory_order_relaxed);
-    } else {
-        // Heap fallback path.
-        delete c;
-    }
-}
-
-int chunkPoolInUse()          { return g_chunkPoolInUse.load(std::memory_order_relaxed); }
-int chunkPoolHighWater()      { return g_chunkPoolHighWater.load(std::memory_order_relaxed); }
-int chunkPoolCapacity()       { return CHUNK_POOL_CAPACITY; }
-int chunkHeapFallbackCount()  { return g_chunkHeapFallbackCount.load(std::memory_order_relaxed); }
 
 // ── Sphere projection ───────────────────────────────────────────────────────
 Vec3 cubeToSphere(Face face, float u, float v) {
@@ -456,10 +352,10 @@ bool shouldMerge(Chunk* c, const FrameContext& ctx) {
 void split(Chunk* c) {
     float um = (c->u0 + c->u1) * 0.5f;
     float vm = (c->v0 + c->v1) * 0.5f;
-    c->children[0] = allocChunk(c->u0, c->v0, um, vm, c->level+1, c->face);
-    c->children[1] = allocChunk(um, c->v0, c->u1, vm, c->level+1, c->face);
-    c->children[2] = allocChunk(c->u0, vm, um, c->v1, c->level+1, c->face);
-    c->children[3] = allocChunk(um, vm, c->u1, c->v1, c->level+1, c->face);
+    c->children[0] = new Chunk{c->u0, c->v0, um, vm, c->level+1, c->face};
+    c->children[1] = new Chunk{um, c->v0, c->u1, vm, c->level+1, c->face};
+    c->children[2] = new Chunk{c->u0, vm, um, c->v1, c->level+1, c->face};
+    c->children[3] = new Chunk{um, vm, c->u1, c->v1, c->level+1, c->face};
     for (int i = 0; i < 4; i++) {
         c->children[i]->mesh = generateMesh(c->children[i]);
         uploadMesh(c->children[i]->mesh);
@@ -472,108 +368,24 @@ static void releaseMeshBuffers(Chunk* c) {
     freeMeshSlot(c->mesh);
 }
 
-// Deferred-deletion queue.  Main-thread only — no synchronisation needed.
-// merge() / freeChunkSubtree() walk the subtree to release mesh-pool slots
-// (so the pool stays available for new splits) and cancel pending split
-// requests (so workers don't write into doomed chunks), then push the
-// chunk pointers here.  processDeferredDeletions(N) pops up to N chunks and
-// `delete`s them, capping per-frame allocator work regardless of cascade
-// depth.  At top LOD with rapid mouse-look the cascade can be 40+ chunks
-// per frame; deleting them inline produced the 3 ms peak-merge spikes
-// observed in the post-PR#14 trace.
-static std::vector<Chunk*> g_deletionQueue;
-
-// Per-frame tick accumulators for update() sub-phases.  Accumulated inline
-// during the recursive walk; converted to ms once at the end of
-// updatePlanet() to avoid per-node division + SDL_GetPerformanceFrequency()
-// calls.  Reset at the start of each updatePlanet() call.
-static uint64_t g_updVisTicks      = 0;
-static uint64_t g_updFracTicks     = 0;
-// Sub-breakdown of the 'rest' residual to localise LOD decision churn
-// (requestSplit bursts, triggered by mixed near+far view boundaries where
-// many chunks sit at the split/merge threshold) from traversal overhead
-// (child-sort on non-leaf nodes).  Converted to ms once per frame in
-// updatePlanet().
-static uint64_t g_updReqSplitTicks = 0;
-static uint64_t g_updSortTicks     = 0;
-static int      g_updReqSplitCount = 0;
-
 void freeChunkSubtree(Chunk* c) {
     if (!c) return;
     if (c->pendingSplit) {
-        // Cancel the in-flight worker split by removing its gen from the
-        // validity set.  pollSplitResults will then discard the result when
-        // it arrives, without ever touching this (deleted) Chunk*.
-        g_validSplitGens.erase(c->pendingSplitGen);
-        c->pendingSplit    = false;
-        c->pendingSplitGen = 0;
+        g_validSplitParents.erase(c);
+        c->pendingSplit = false;
     }
     if (!c->isLeaf)
         for (int i = 0; i < 4; i++) { freeChunkSubtree(c->children[i]); c->children[i] = nullptr; }
     releaseMeshBuffers(c);
-    // Count every Chunk that flows through a merge / subtree free.  Reads
-    // as "queued for deferred deletion this frame" — actual delete happens
-    // in processDeferredDeletions, possibly across subsequent frames.
-    g_frameStats.freedChunkCount++;
-    g_deletionQueue.push_back(c);
-}
-
-void processDeferredDeletions(int maxThisFrame) {
-    // Time the whole call (including the no-work early return) so that the
-    // breakdown printout can attribute the cost cleanly.  Previously the
-    // CRT heap-free cost of bursty delete storms landed untracked in the
-    // 'rest' residual of update() because this was called inside the
-    // timeUpdateMs ScopedTimer in main.cpp.  post-PR#18 metrics showed
-    // that residual ('other') correlated with pdel at r=+0.425 and was
-    // 5x higher in windows with pdel >= 16 than in windows with pdel < 16,
-    // so we surface it explicitly here.
-    uint64_t const t0 = SDL_GetPerformanceCounter();
-    int n = static_cast<int>(g_deletionQueue.size());
-    if (maxThisFrame < n) n = maxThisFrame;
-    if (n <= 0) {
-        g_frameStats.deletionsThisFrame = 0;
-        g_frameStats.deletionQueueDepth = static_cast<int>(g_deletionQueue.size());
-        g_frameStats.timeDeletionsMs += static_cast<float>(
-            (SDL_GetPerformanceCounter() - t0) * 1000.0 / SDL_GetPerformanceFrequency());
-        return;
-    }
-    // Pop from the back so vector shrink is O(1).  Order of deletion is
-    // irrelevant — chunks have no inter-pointers at this stage (mesh slots
-    // already returned, children pointers cleared by the recursive walk in
-    // freeChunkSubtree).
-    int const start = static_cast<int>(g_deletionQueue.size()) - n;
-    for (int i = static_cast<int>(g_deletionQueue.size()) - 1; i >= start; i--) {
-        freeChunk(g_deletionQueue[i]);
-    }
-    g_deletionQueue.resize(start);
-    g_frameStats.deletionsThisFrame = n;
-    g_frameStats.deletionQueueDepth = static_cast<int>(g_deletionQueue.size());
-    g_frameStats.timeDeletionsMs += static_cast<float>(
-        (SDL_GetPerformanceCounter() - t0) * 1000.0 / SDL_GetPerformanceFrequency());
-}
-
-int deferredDeletionQueueSize() {
-    return static_cast<int>(g_deletionQueue.size());
+    delete c;
 }
 
 // Merge: cancel pending background splits, release GPU buffers, free subtree.
 // Parent keeps its own mesh (drawn until split completes later).
 void merge(Chunk* c) {
-    // Accumulate merge() wall-clock time into the per-frame breakdown so we
-    // can attribute near-surface stalls to the synchronous subtree free path.
-    uint64_t mergeStart = SDL_GetPerformanceCounter();
-    g_frameStats.mergeCount++;
-
     if (c->pendingSplit) {
-        // Cancel the in-flight split by removing its gen from the validity
-        // set.  The stale result will be discarded on arrival.
-        g_validSplitGens.erase(c->pendingSplitGen);
-        c->pendingSplit    = false;
-        c->pendingSplitGen = 0;
-
-        uint64_t mergeEnd = SDL_GetPerformanceCounter();
-        g_frameStats.timeMergeMs += static_cast<float>(
-            (mergeEnd - mergeStart) * 1000.0 / SDL_GetPerformanceFrequency());
+        g_validSplitParents.erase(c);  // remove from validity set
+        c->pendingSplit = false;
         return;  // no children yet — just cancel the request
     }
     for (int i = 0; i < 4; i++) {
@@ -581,10 +393,6 @@ void merge(Chunk* c) {
         c->children[i] = nullptr;
     }
     c->isLeaf = true;
-
-    uint64_t mergeEnd = SDL_GetPerformanceCounter();
-    g_frameStats.timeMergeMs += static_cast<float>(
-        (mergeEnd - mergeStart) * 1000.0 / SDL_GetPerformanceFrequency());
 }
 
 static float chunkDistSq(Chunk* c, const FrameContext& ctx) {
@@ -614,72 +422,35 @@ static void sortChildrenByDistance(Chunk* children[4], int order[4], const Frame
 }
 
 // ── Recursive LOD update ─────────────────────────────────────────────────────
-// Sub-phase timing: two per-node QueryPerformanceCounter reads bracket
-// isChunkVisible() and chunkScreenFraction(), which are the two non-trivial
-// per-node compute phases.  Accumulated into g_frameStats so the frame
-// breakdown can print a `peak upd` split into vis / frac / residual (=
-// recursion + sort + decisions + requestSplit).  At ~1200 live chunks ×
-// 3 counter reads per node, measurement overhead is ~100 µs/frame on
-// Windows — small relative to the 2–3 ms we are trying to localise.
 void update(Chunk* c, const FrameContext& ctx) {
-    g_frameStats.updVisits++;
-    // AABB is immutable for a given Chunk — compute it exactly once per chunk
-    // lifetime.  This is the hot cost at high altitude where most of the tree
-    // is visible and update() is called on thousands of nodes per frame.
-    if (!c->aabbCached) {
-        c->cachedAABB  = chunkAABB(c);
-        c->aabbCached  = true;
-    }
-    // Visibility does depend on the frame's camera/frustum, so it is
-    // recomputed each time update() visits this chunk.
-    uint64_t _t0 = SDL_GetPerformanceCounter();
-    c->cachedVisible    = isChunkVisible(c, c->cachedAABB, ctx);
-    c->visibilityCached = true;
-    const bool visible  = c->cachedVisible;
-    uint64_t _t1 = SDL_GetPerformanceCounter();
+    // Populate the per-chunk visibility cache so drawChunk() can skip the
+    // SAT + AABB recomputation later in the frame.
+    c->cachedAABB    = chunkAABB(c);
+    c->cachedVisible = isChunkVisible(c, c->cachedAABB, ctx);
+    c->cacheValid    = true;
+    const bool visible = c->cachedVisible;
 
-    // Compute the screen-space fraction once per node and derive both split
-    // and merge decisions from it, rather than calling chunkScreenFraction
-    // twice via shouldSplit() + shouldMerge().
-    const float frac        = chunkScreenFraction(c, ctx);
-    const float splitThresh = splitThreshold(c->level);
-    const bool  doSplit     = frac > splitThresh && c->level < MAX_LEVEL;
-    const bool  doMerge     = frac < splitThresh / MERGE_HYSTERESIS || c->level >= MAX_LEVEL;
-    uint64_t _t2 = SDL_GetPerformanceCounter();
-
-    // Accumulate ticks; convert to ms once at end of updatePlanet() to avoid
-    // per-node float division + SDL_GetPerformanceFrequency() call overhead.
-    g_updVisTicks  += (_t1 - _t0);
-    g_updFracTicks += (_t2 - _t1);
-
-    if (doSplit && visible) {
+    if (shouldSplit(c, ctx) && visible) {
         if (c->isLeaf && !c->pendingSplit) {
             if (SDL_GetPerformanceCounter() >= ctx.splitDeadline) return;
             if (g_splitsThisFrame >= g_splitsCapThisFrame) return;
-            uint64_t _rs0 = SDL_GetPerformanceCounter();
             requestSplit(c);
-            g_updReqSplitTicks += (SDL_GetPerformanceCounter() - _rs0);
-            g_updReqSplitCount++;
             g_splitsThisFrame++;
         }
         if (!c->isLeaf) {
             int order[4];
-            uint64_t _so0 = SDL_GetPerformanceCounter();
             sortChildrenByDistance(c->children, order, ctx);
-            g_updSortTicks += (SDL_GetPerformanceCounter() - _so0);
             for (int i = 0; i < 4; i++) update(c->children[order[i]], ctx);
         }
     } else if (c->isLeaf) {
         if (c->pendingSplit && !visible) merge(c);
-    } else if (doMerge) {
+    } else if (shouldMerge(c, ctx)) {
         merge(c);
     } else if (!visible) {
         // Chunk not visible — preserve subtree (don't merge, don't recurse)
     } else {
         int order[4];
-        uint64_t _so0 = SDL_GetPerformanceCounter();
         sortChildrenByDistance(c->children, order, ctx);
-        g_updSortTicks += (SDL_GetPerformanceCounter() - _so0);
         for (int i = 0; i < 4; i++) update(c->children[order[i]], ctx);
     }
 }
@@ -689,21 +460,11 @@ void update(Chunk* c, const FrameContext& ctx) {
 // Create the 6 root chunks (one per cube face) and upload initial meshes
 void initPlanet() {
     for (int i = 0; i < 6; i++) {
-        Chunk* r = allocChunk(-1, -1, 1, 1, 0, (Face)i);
+        Chunk* r = new Chunk{-1, -1, 1, 1, 0, (Face)i};
         r->mesh = generateMesh(r);
         uploadMesh(r->mesh);
         roots.push_back(r);
     }
-}
-
-// Shutdown counterpart to initPlanet.  Walks every live chunk reachable from
-// the 6 roots, cancels any in-flight pending splits, releases GPU mesh-pool
-// slots, and enqueues every chunk into g_deletionQueue.  Caller must drain
-// that queue via processDeferredDeletions(INT_MAX) before destroyChunkAllocator
-// to actually invoke ~Chunk() (which frees the Mesh's vertex/index vectors).
-void destroyPlanet() {
-    for (Chunk* r : roots) freeChunkSubtree(r);
-    roots.clear();
 }
 
 // Adaptive LOD update: caps background splits based on queue depth
@@ -713,19 +474,5 @@ void updatePlanet(const FrameContext& ctx) {
         g_splitsCapThisFrame = std::max(4, MAX_SPLITS_PER_FRAME - q / 8);
     }
     g_splitsThisFrame = 0;
-    g_updVisTicks = 0;
-    g_updFracTicks = 0;
-    g_updReqSplitTicks = 0;
-    g_updSortTicks = 0;
-    g_updReqSplitCount = 0;
     for (auto r : roots) update(r, ctx);
-    // Convert tick accumulators to milliseconds for the frame breakdown.
-    // SDL_GetPerformanceFrequency() is called exactly once per frame here
-    // instead of once per node inside update().
-    float const freq = static_cast<float>(SDL_GetPerformanceFrequency());
-    g_frameStats.updVisMs       = static_cast<float>(g_updVisTicks)      * 1000.0f / freq;
-    g_frameStats.updFracMs      = static_cast<float>(g_updFracTicks)     * 1000.0f / freq;
-    g_frameStats.updReqSplitMs  = static_cast<float>(g_updReqSplitTicks) * 1000.0f / freq;
-    g_frameStats.updSortMs      = static_cast<float>(g_updSortTicks)     * 1000.0f / freq;
-    g_frameStats.updReqSplitCount = g_updReqSplitCount;
 }
