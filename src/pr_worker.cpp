@@ -118,6 +118,21 @@ void requestSplit(Chunk* c) {
 // instead of 2 × SDL_CreateGPUTransferBuffer + 2 × Release per uploaded chunk.
 void pollSplitResults() {
     g_uploadsThisFrame = 0;
+    // Reset the upload sub-phase timers + counters here (not in
+    // FrameStats::resetFrameCounters) because this function runs AFTER the
+    // frame-cap sleep and peak-tracking/printout for the current frame; the
+    // peaks + breakdown line read last frame's values.  If we zeroed these
+    // in resetFrameCounters at the top of the frame, the breakdown would
+    // always see zero (fields are written here in the same frame AFTER the
+    // print site).  Same invariant timeUploadMs already relies on — it is
+    // also not reset in resetFrameCounters.
+    g_frameStats.timeUplAcqMs     = 0.0f;
+    g_frameStats.timeUplAllocMs   = 0.0f;
+    g_frameStats.timeUplStageMs   = 0.0f;
+    g_frameStats.timeUplSubmitMs  = 0.0f;
+    g_frameStats.uploadParentCount = 0;
+    g_frameStats.uploadChildCount  = 0;
+    g_frameStats.uploadBytes       = 0;
 
     // Cap the number of parent results drained per frame.  Previously this
     // code did results.swap(g_resultQueue) and processed the entire backlog

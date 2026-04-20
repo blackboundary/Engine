@@ -160,9 +160,14 @@ struct FrameStats {
         updReqSplitCount = 0;
         queuePending = queueReady = queueUploaded = 0;
         timeAcqCmdMs = timeAcqSwapMs = 0.0f;
-        timeUplAcqMs = timeUplAllocMs = timeUplStageMs = timeUplSubmitMs = 0.0f;
-        uploadParentCount = uploadChildCount = 0;
-        uploadBytes = 0;
+        // Upload sub-phase fields (timeUplAcqMs / …StageMs / …SubmitMs /
+        // uploadParentCount / uploadChildCount / uploadBytes) are NOT reset
+        // here: pollSplitResults runs AFTER the peak-tracking + breakdown
+        // printout for this frame, so the current-frame breakdown reads
+        // values set by the *previous* frame's pollSplitResults (same
+        // convention as timeUploadMs).  Zeroing those fields is done at
+        // the top of pollSplitResults itself, which correctly covers both
+        // the 'did real work' and 'early-return' paths.
     }
 };
 extern FrameStats g_frameStats;
