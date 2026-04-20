@@ -197,6 +197,10 @@ int main(int, char**)
         if (!g_gpu.depthTexture) std::fprintf(stderr, "Failed to create depth texture: %s\n", SDL_GetError());
     }
 
+    // Initialise the Chunk slab allocator BEFORE initPlanet() (which allocates
+    // the 6 root chunks) and BEFORE startMeshWorker() (workers call allocChunk
+    // from the background thread).  See pr_chunk.h for design notes.
+    initChunkAllocator();
     initPlanet();
     initPlayer();
     initCamera();
@@ -573,8 +577,17 @@ int main(int, char**)
             // therefore exclude timeUploadMs to avoid subtracting the previous
             // frame's upload from this frame's wall and under-reporting the
             // real untimed work.  Upload is printed separately below.
-            float timed = g_frameStats.timeUpdateMs + g_frameStats.timeDrawMs
-                        + g_frameStats.timeAcquireMs + g_frameStats.timeSubmitMs;
+            //
+            // timeDeletionsMs is included in the 'timed' sum: wall spans
+            // frame start -> end of submit, and processDeferredDeletions
+            // runs in that span (between updatePlanet and AcquireGPU).
+            // Previously deletions were folded into timeUpdateMs so the
+            // sum was correct; now they have their own bucket and must be
+            // added here, otherwise deletion cost silently re-absorbs into
+            // 'other' and defeats the purpose of this PR.
+            float timed = g_frameStats.timeUpdateMs   + g_frameStats.timeDeletionsMs
+                        + g_frameStats.timeDrawMs
+                        + g_frameStats.timeAcquireMs  + g_frameStats.timeSubmitMs;
             float other = g_frameStats.timeWallMs - timed;
             if (other < 0.0f) other = 0.0f;   // can be negative by a few µs due to timer granularity
             float budget = static_cast<float>(TARGET_FRAME_TIME);
@@ -771,6 +784,9 @@ int main(int, char**)
     }
 
     stopMeshWorker();
+    // Slab is static storage so this is bookkeeping-only; must run AFTER
+    // stopMeshWorker() to guarantee no worker is still in allocChunk().
+    destroyChunkAllocator();
     destroyRender();
     if (g_gpu.depthTexture) SDL_ReleaseGPUTexture(g_gpu.device, g_gpu.depthTexture);
     if (g_gpu.fillPipeline) SDL_ReleaseGPUGraphicsPipeline(g_gpu.device, g_gpu.fillPipeline);

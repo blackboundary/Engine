@@ -83,6 +83,30 @@ extern const float MERGE_HYSTERESIS;       // merge threshold = split threshold 
 // ── Planet roots ─────────────────────────────────────────────────────────────
 extern std::vector<Chunk*> roots;   // 6 root chunks (one per cube face)
 
+// ── Chunk slab allocator ─────────────────────────────────────────────────────
+// Pre-allocated fixed-capacity pool of Chunk objects.  CRT heap new/delete for
+// Chunks used to land ~2 ms on the main thread during rapid LOD churn (peak
+// DEL 2.03 ms post-PR#19 with 32-chunk delete storms); this allocator replaces
+// every `new Chunk` / `delete Chunk` site with an O(1) freelist pop/push.
+//
+// Thread-safety: allocChunk() may be called from worker threads (see
+// pr_worker.cpp — workers create 4 children per split), so the freelist is
+// guarded by a mutex.  freeChunk() is currently main-thread only
+// (processDeferredDeletions) but is thread-safe anyway via the same mutex.
+//
+// Heap fallback: if the pool is exhausted, allocChunk() falls back to CRT
+// `new` and logs once.  freeChunk() detects heap-allocated chunks via pointer
+// range check and CRT-deletes them.  Pool is sized generously
+// (CHUNK_POOL_CAPACITY) to keep the fallback path cold.
+void   initChunkAllocator();
+void   destroyChunkAllocator();
+Chunk* allocChunk(float u0, float v0, float u1, float v1, int level, Face face);
+void   freeChunk(Chunk* c);
+int    chunkPoolInUse();       // current live chunks in slab (not incl heap fallback)
+int    chunkPoolHighWater();   // max ever observed in slab
+int    chunkPoolCapacity();    // CHUNK_POOL_CAPACITY
+int    chunkHeapFallbackCount();
+
 // ── Functions ────────────────────────────────────────────────────────────────
 // Sphere projection
 Vec3 cubeToSphere(Face face, float u, float v);
