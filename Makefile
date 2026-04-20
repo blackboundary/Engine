@@ -33,41 +33,22 @@ WDELOBJ = $(SRC:$(SRCDIR)/%$(EXT)=$(OBJDIR)\\%.o)
 
 all: shaders $(APPNAME)
 
-# Shader compilation — .glsl/.comp → .spv (auto-rebuilt when source changes)
-# Compute shaders include atmos_common.glsl; the -I flag covers the include
-# path regardless of shader stage.
-GLSLC_FLAGS = -I $(SHADERDIR)
-
+# Shader compilation — .glsl → .spv (auto-rebuilt when source changes)
 .PHONY: shaders
-shaders: \
-	$(SHADERDIR)/vert.spv \
-	$(SHADERDIR)/frag.spv \
-	$(SHADERDIR)/sky_vert.spv \
-	$(SHADERDIR)/sky_frag.spv \
-	$(SHADERDIR)/atmos_trans.spv \
-	$(SHADERDIR)/atmos_sky.spv \
-	$(SHADERDIR)/atmos_aerial.spv
+shaders: $(SHADERDIR)/vert.spv $(SHADERDIR)/frag.spv \
+         $(SHADERDIR)/sky_vert.spv $(SHADERDIR)/sky_frag.spv
 
 $(SHADERDIR)/vert.spv: $(SHADERDIR)/vert.glsl
-	$(GLSLC) $(GLSLC_FLAGS) -fshader-stage=vert $< -o $@
+	$(GLSLC) -fshader-stage=vert $< -o $@
 
 $(SHADERDIR)/frag.spv: $(SHADERDIR)/frag.glsl
-	$(GLSLC) $(GLSLC_FLAGS) -fshader-stage=frag $< -o $@
+	$(GLSLC) -fshader-stage=frag $< -o $@
 
 $(SHADERDIR)/sky_vert.spv: $(SHADERDIR)/sky_vert.glsl
-	$(GLSLC) $(GLSLC_FLAGS) -fshader-stage=vert $< -o $@
+	$(GLSLC) -fshader-stage=vert $< -o $@
 
-$(SHADERDIR)/sky_frag.spv: $(SHADERDIR)/sky_frag.glsl $(SHADERDIR)/atmos_common.glsl
-	$(GLSLC) $(GLSLC_FLAGS) -fshader-stage=frag $< -o $@
-
-$(SHADERDIR)/atmos_trans.spv: $(SHADERDIR)/atmos_trans.comp $(SHADERDIR)/atmos_common.glsl
-	$(GLSLC) $(GLSLC_FLAGS) -fshader-stage=comp $< -o $@
-
-$(SHADERDIR)/atmos_sky.spv: $(SHADERDIR)/atmos_sky.comp $(SHADERDIR)/atmos_common.glsl
-	$(GLSLC) $(GLSLC_FLAGS) -fshader-stage=comp $< -o $@
-
-$(SHADERDIR)/atmos_aerial.spv: $(SHADERDIR)/atmos_aerial.comp $(SHADERDIR)/atmos_common.glsl
-	$(GLSLC) $(GLSLC_FLAGS) -fshader-stage=comp $< -o $@
+$(SHADERDIR)/sky_frag.spv: $(SHADERDIR)/sky_frag.glsl
+	$(GLSLC) -fshader-stage=frag $< -o $@
 
 # Builds the app
 $(APPNAME): $(OBJ)
