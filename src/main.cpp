@@ -255,6 +255,19 @@ int main(int, char**)
     int   peakQueueReady       = 0;
     int   peakQueueUploaded    = 0;
 
+    // Acquire / upload sub-phase peaks — reset every breakdown window.
+    // Diagnostic-only (added to localise GPU-side spikes previously hidden
+    // inside the aggregate timeAcquireMs / timeUploadMs).
+    float peakAcqCmdMs     = 0.0f;
+    float peakAcqSwapMs    = 0.0f;
+    float peakUplAcqMs     = 0.0f;
+    float peakUplAllocMs   = 0.0f;
+    float peakUplStageMs   = 0.0f;
+    float peakUplSubmitMs  = 0.0f;
+    int   peakUplParentCount = 0;
+    int   peakUplChildCount  = 0;
+    uint32_t peakUplBytes    = 0;
+
     // ── Benchmark state ───────────────────────────────────────────────────────
     enum class BenchState { Idle, Waiting, Sampling, Done };
     BenchState benchState = BenchState::Idle;
@@ -474,11 +487,29 @@ int main(int, char**)
         SDL_GPUCommandBuffer* cmd = nullptr;
         SDL_GPUTexture* swap = nullptr;
         {
-            ScopedTimer _t(&g_frameStats.timeAcquireMs);
+            // Split acquire into cmd-buffer acquire and swapchain acquire.
+            // Swapchain acquire is the SDL call that blocks on GPU
+            // back-pressure under MAILBOX with frames-in-flight=1; isolating
+            // it pinpoints GPU-side stalls versus command-buffer pool waits.
+            double const qpcFreq = static_cast<double>(SDL_GetPerformanceFrequency());
+            uint64_t const t0 = SDL_GetPerformanceCounter();
             cmd = SDL_AcquireGPUCommandBuffer(g_gpu.device);
-            if (!cmd) { std::fprintf(stderr, "SDL_AcquireGPUCommandBuffer failed: %s\n", SDL_GetError()); break; }
-            if (!SDL_AcquireGPUSwapchainTexture(cmd, window, &swap, nullptr, nullptr))
-            { std::fprintf(stderr, "SDL_AcquireGPUSwapchainTexture failed: %s\n", SDL_GetError()); SDL_CancelGPUCommandBuffer(cmd); break; }
+            uint64_t const t1 = SDL_GetPerformanceCounter();
+            g_frameStats.timeAcqCmdMs = static_cast<float>((t1 - t0) * 1000.0 / qpcFreq);
+            if (!cmd) {
+                std::fprintf(stderr, "SDL_AcquireGPUCommandBuffer failed: %s\n", SDL_GetError());
+                g_frameStats.timeAcquireMs = g_frameStats.timeAcqCmdMs;
+                break;
+            }
+            bool const swapOk = SDL_AcquireGPUSwapchainTexture(cmd, window, &swap, nullptr, nullptr);
+            uint64_t const t2 = SDL_GetPerformanceCounter();
+            g_frameStats.timeAcqSwapMs = static_cast<float>((t2 - t1) * 1000.0 / qpcFreq);
+            g_frameStats.timeAcquireMs = g_frameStats.timeAcqCmdMs + g_frameStats.timeAcqSwapMs;
+            if (!swapOk) {
+                std::fprintf(stderr, "SDL_AcquireGPUSwapchainTexture failed: %s\n", SDL_GetError());
+                SDL_CancelGPUCommandBuffer(cmd);
+                break;
+            }
         }
         if (!swap) { SDL_SubmitGPUCommandBuffer(cmd); continue; }
 
@@ -566,6 +597,15 @@ int main(int, char**)
         if (g_frameStats.queuePending       > peakQueuePending)     peakQueuePending     = g_frameStats.queuePending;
         if (g_frameStats.queueReady         > peakQueueReady)       peakQueueReady       = g_frameStats.queueReady;
         if (g_frameStats.queueUploaded      > peakQueueUploaded)    peakQueueUploaded    = g_frameStats.queueUploaded;
+        if (g_frameStats.timeAcqCmdMs       > peakAcqCmdMs)         peakAcqCmdMs         = g_frameStats.timeAcqCmdMs;
+        if (g_frameStats.timeAcqSwapMs      > peakAcqSwapMs)        peakAcqSwapMs        = g_frameStats.timeAcqSwapMs;
+        if (g_frameStats.timeUplAcqMs       > peakUplAcqMs)         peakUplAcqMs         = g_frameStats.timeUplAcqMs;
+        if (g_frameStats.timeUplAllocMs     > peakUplAllocMs)       peakUplAllocMs       = g_frameStats.timeUplAllocMs;
+        if (g_frameStats.timeUplStageMs     > peakUplStageMs)       peakUplStageMs       = g_frameStats.timeUplStageMs;
+        if (g_frameStats.timeUplSubmitMs    > peakUplSubmitMs)      peakUplSubmitMs      = g_frameStats.timeUplSubmitMs;
+        if (g_frameStats.uploadParentCount  > peakUplParentCount)   peakUplParentCount   = g_frameStats.uploadParentCount;
+        if (g_frameStats.uploadChildCount   > peakUplChildCount)    peakUplChildCount    = g_frameStats.uploadChildCount;
+        if (g_frameStats.uploadBytes        > peakUplBytes)         peakUplBytes         = g_frameStats.uploadBytes;
 
         // Title bar stats + frame breakdown
         titleFrames++;
@@ -604,9 +644,19 @@ int main(int, char**)
                         g_frameStats.updVisits);
             }
             mprintf("  draw:    %5.2f ms  (command recording)\n",           g_frameStats.timeDrawMs);
-            mprintf("  acquire: %5.2f ms  (SDL_AcquireGPU* — GPU backpressure)\n", g_frameStats.timeAcquireMs);
+            mprintf("  acquire: %5.2f ms  (cmd %5.2f  swap %5.2f — swap blocks on GPU backpressure)\n",
+                    g_frameStats.timeAcquireMs,
+                    g_frameStats.timeAcqCmdMs, g_frameStats.timeAcqSwapMs);
             mprintf("  submit:  %5.2f ms  (GPU submit)\n",                  g_frameStats.timeSubmitMs);
-            mprintf("  upload:  %5.2f ms  (mesh uploads)\n",                g_frameStats.timeUploadMs);
+            mprintf("  upload:  %5.2f ms  (acq %5.2f  alloc %5.2f  stage %5.2f  submit %5.2f  parents=%d  kids=%d  bytes=%u)\n",
+                    g_frameStats.timeUploadMs,
+                    g_frameStats.timeUplAcqMs,
+                    g_frameStats.timeUplAllocMs,
+                    g_frameStats.timeUplStageMs,
+                    g_frameStats.timeUplSubmitMs,
+                    g_frameStats.uploadParentCount,
+                    g_frameStats.uploadChildCount,
+                    g_frameStats.uploadBytes);
             mprintf("  other:   %5.2f ms  (input/player/camera/etc — untimed)\n", other);
             mprintf("  wall:    %5.2f ms / %.1f ms budget  (full CPU frame, pre-sleep)\n",
                     g_frameStats.timeWallMs, budget);
@@ -622,6 +672,15 @@ int main(int, char**)
                     g_frameStats.queueUploaded);
             mprintf("  peak wall %5.2f ms  acq %5.2f ms  upd %5.2f ms  sub %5.2f ms  upl %5.2f ms\n",
                     peakWallMs, peakAcquireMs, peakUpdateMs, peakSubmitMs, peakUploadMs);
+            // Sub-phase peaks for acquire + upload.  Peaks may come from
+            // different frames, so reading this line is a per-phase ceiling
+            // rather than a sum that equals peak acq / peak upl.
+            mprintf("  peak acq %5.2f ms   cmd %5.2f  swap %5.2f\n",
+                    peakAcquireMs, peakAcqCmdMs, peakAcqSwapMs);
+            mprintf("  peak upl %5.2f ms   acq %5.2f  alloc %5.2f  stage %5.2f  submit %5.2f  (parents<=%d  kids<=%d  bytes<=%u)\n",
+                    peakUploadMs,
+                    peakUplAcqMs, peakUplAllocMs, peakUplStageMs, peakUplSubmitMs,
+                    peakUplParentCount, peakUplChildCount, peakUplBytes);
             mprintf("  peak upd %5.2f ms   vis %5.2f  frac %5.2f  visits=%d\n",
                     peakUpdateMs, peakUpdVisMs, peakUpdFracMs, peakUpdVisits);
             {
@@ -673,6 +732,10 @@ int main(int, char**)
             peakUpdReqSplitMs = peakUpdSortMs = 0.0f;
             peakUpdReqSplitCount = 0;
             peakQueuePending = peakQueueReady = peakQueueUploaded = 0;
+            peakAcqCmdMs = peakAcqSwapMs = 0.0f;
+            peakUplAcqMs = peakUplAllocMs = peakUplStageMs = peakUplSubmitMs = 0.0f;
+            peakUplParentCount = peakUplChildCount = 0;
+            peakUplBytes = 0;
 
             // LOD convergence state
             int lodBacklog = wStats.pendingRequests + wStats.readyResults;
