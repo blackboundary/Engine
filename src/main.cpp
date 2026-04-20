@@ -47,7 +47,24 @@ int SCREEN_HEIGHT = 720;
 // to stdout/stderr only, to keep the file parseable.
 static FILE* g_metricsFile = nullptr;
 
+// Runtime toggle for the breakdown print path.  Motivation: PR #26 metrics show
+// peakPrintMs up to ~13 ms per 500 ms (a dropped frame at 60 FPS, ~2 Hz stutter)
+// while the subjective camera stall persists — user hypothesis is that the
+// console/file write path itself is contributing.  With this flag we can A/B
+// test the same camera trajectory with printing on vs off without restarting.
+//
+// Defaults to true so the existing workflow is unchanged.  Flip via:
+//   * command line: `pr.exe --no-metrics`   (disables at startup)
+//   * in-session:   press `P` key           (toggles)
+//
+// When false, `mprintf` returns without writing to stdout OR g_metricsFile,
+// and the fflush / SDL_SetWindowTitle calls in the print block are skipped.
+// peakPrintMs will therefore show ~0 while disabled, which IS the test: if
+// the camera feels smoother with printing off, the stutter was print-driven.
+static bool g_metricsEnabled = true;
+
 static void mprintf(const char* fmt, ...) {
+    if (!g_metricsEnabled) return;
     char buf[1024];
     va_list args;
     va_start(args, fmt);
@@ -116,8 +133,16 @@ static void initCamera() {
     gridFromAbsoluteD(abs, g_cam.camera.cell, g_cam.camera.pos);
 }
 
-int main(int, char**)
+int main(int argc, char** argv)
 {
+    // Parse `--no-metrics` to start with metrics printing off.  Runtime `P`
+    // key still toggles regardless of CLI flag.  Any other argv is ignored.
+    for (int i = 1; i < argc; i++) {
+        if (argv[i] && std::strcmp(argv[i], "--no-metrics") == 0) {
+            g_metricsEnabled = false;
+        }
+    }
+
     if (!SDL_Init(SDL_INIT_VIDEO))
     {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
@@ -394,6 +419,17 @@ int main(int, char**)
                 }
                 else if (e.key.key == SDLK_F3) printPrecisionDiagnostic();
                 else if (e.key.key == SDLK_F4) g_sunPaused = !g_sunPaused;
+                // Runtime toggle for the breakdown-print path.  Bound to `P` so
+                // the user can feel the difference mid-run: press once to turn
+                // printing off, move the camera to A/B-compare stutter, press
+                // again to turn it back on.  Also dumps a one-line stderr hint
+                // so the state change is visible even when stdout is silenced.
+                else if (e.key.key == SDLK_P) {
+                    g_metricsEnabled = !g_metricsEnabled;
+                    std::fprintf(stderr, "[metrics] printing %s\n",
+                                 g_metricsEnabled ? "ENABLED" : "DISABLED");
+                    std::fflush(stderr);
+                }
                 else if (e.key.key == SDLK_F5) {
                     Vec3d absD = transform_absoluteD(&g_cam.camera);
                     std::printf("\n=== Camera Transform ===\n");
@@ -788,11 +824,18 @@ int main(int, char**)
             mprintf("  peak dt  %5.2f ms   draw %5.2f  other %5.2f   print %5.2f  sleep %5.2f  loopEnd %5.2f\n",
                     peakDtMs, peakDrawMs, peakOtherMs, peakPrintMs, peakSleepMs, peakLoopEndMs);
             mprintf("=======================\n");
-            if (g_metricsFile) std::fflush(g_metricsFile);
-            // Flush stdout explicitly so the console can never lag metrics.txt
-            // on Windows — eliminates "is the print actually buffered?" as a
-            // confounding variable when correlating stall events.
-            std::fflush(stdout);
+            // Skip both fflush calls when metrics are disabled so peakPrintMs
+            // captures the pure "printing off" cost (should be ~0 µs).  mprintf
+            // short-circuits when disabled, so there's nothing buffered to
+            // flush anyway.
+            if (g_metricsEnabled) {
+                if (g_metricsFile) std::fflush(g_metricsFile);
+                // Flush stdout explicitly so the console can never lag
+                // metrics.txt on Windows — eliminates "is the print actually
+                // buffered?" as a confounding variable when correlating
+                // stall events.
+                std::fflush(stdout);
+            }
 
             peakWallMs = peakAcquireMs = peakUpdateMs = peakSubmitMs = peakUploadMs = 0.0f;
             peakMergeMs = 0.0f;
@@ -831,7 +874,11 @@ int main(int, char**)
                 titleAvgMs, static_cast<int>(1000.0 / titleAvgMs),
                 g_frameStats.drawCalls, g_frameStats.triCount, g_frameStats.maxLOD, MAX_LEVEL, ctx.cameraAltitude,
                 static_cast<int>(util * 100.0f + 0.5f), poolWarn);
-            SDL_SetWindowTitle(window, titleBuf);
+            // Gated: SDL_SetWindowTitle is a system call that under Windows
+            // ends up in user32's SetWindowTextW, which marshalls onto the
+            // window's message thread.  If THAT is the stall path, disabling
+            // it will remove the stutter.
+            if (g_metricsEnabled) SDL_SetWindowTitle(window, titleBuf);
 
             titleAccum    = 0.0;
             titleCpuAccum = 0.0;
