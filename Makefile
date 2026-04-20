@@ -57,7 +57,7 @@ $(SHADERDIR)/frag.spv: $(SHADERDIR)/frag.glsl
 $(SHADERDIR)/sky_vert.spv: $(SHADERDIR)/sky_vert.glsl
 	$(GLSLC) $(GLSLC_FLAGS) -fshader-stage=vert $< -o $@
 
-$(SHADERDIR)/sky_frag.spv: $(SHADERDIR)/sky_frag.glsl
+$(SHADERDIR)/sky_frag.spv: $(SHADERDIR)/sky_frag.glsl $(SHADERDIR)/atmos_common.glsl
 	$(GLSLC) $(GLSLC_FLAGS) -fshader-stage=frag $< -o $@
 
 $(SHADERDIR)/atmos_trans.spv: $(SHADERDIR)/atmos_trans.comp $(SHADERDIR)/atmos_common.glsl
