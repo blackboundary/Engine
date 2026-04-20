@@ -122,21 +122,6 @@ bool uploadMesh(Mesh& mesh);
 bool uploadMeshBatched(Mesh& mesh, SDL_GPUCopyPass* copyPass,
                        std::vector<SDL_GPUTransferBuffer*>& transfers);
 
-// Batch-upload an array of already-allocated meshes via the persistent
-// staging ring.  All meshes must have valid pool slots (i.e. g_meshPool.alloc
-// has already succeeded on each).  Opens/closes its own copy passes on the
-// caller's command buffer; no transfer-buffer release needed.  Splits into
-// sub-batches of UPLOAD_RING_CHUNKS if `count` exceeds the ring capacity.
-// Returns false only if mapping the ring fails.
-bool uploadMeshBatchStaged(SDL_GPUCommandBuffer* cmd,
-                           Mesh* const* meshes, size_t count);
-
-// Initialise / destroy the persistent upload staging ring.  Must be called
-// after the mesh pool is initialised and before any uploadMeshBatchStaged
-// call.  Safe no-op if already initialised / already destroyed.
-bool initUploadRing(SDL_GPUDevice* dev);
-void destroyUploadRing(SDL_GPUDevice* dev);
-
 // Release a mesh's pool slot back to the free list.
 void freeMeshSlot(Mesh& mesh);
 

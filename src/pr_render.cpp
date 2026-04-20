@@ -47,18 +47,11 @@ bool initRender() {
         std::fprintf(stderr, "Failed to initialize mesh pool\n");
         return false;
     }
-    // Persistent staging ring for batched chunk uploads (pollSplitResults).
-    if (!initUploadRing(g_gpu.device)) {
-        std::fprintf(stderr, "Failed to initialize upload staging ring\n");
-        return false;
-    }
     
     return true;
 }
 
 void destroyRender() {
-    // Release staging ring before tearing the pool down.
-    destroyUploadRing(g_gpu.device);
     // Cleanup mesh pool
     g_meshPool.destroy(g_gpu.device);
 }
@@ -124,11 +117,11 @@ void drawChunk(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, float aspect,
     // back to computing on the spot only if the cache is not yet valid
     // (first frame after construction, before update() has touched this chunk).
     bool visible;
-    if (c->visibilityCached) {
+    if (c->cacheValid) {
         visible = c->cachedVisible;
     } else {
-        if (!c->aabbCached) { c->cachedAABB = chunkAABB(c); c->aabbCached = true; }
-        visible = isChunkVisible(c, c->cachedAABB, ctx);
+        AABB box = chunkAABB(c);
+        visible = isChunkVisible(c, box, ctx);
     }
     if (!visible) { g_frameStats.cullCount++; return; }
     if (!c->isLeaf) {
