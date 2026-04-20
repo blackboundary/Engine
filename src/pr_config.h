@@ -30,6 +30,14 @@ inline constexpr float SUN_INTENSITY            = 22.0f;
 inline constexpr int   ATMOSPHERE_VIEW_SAMPLES  = 16;            // primary ray samples
 inline constexpr int   ATMOSPHERE_LIGHT_SAMPLES = 8;             // secondary (sun) samples
 inline constexpr int   MAX_SPLITS_PER_FRAME = 16;        // max background splits queued
+// Upper bound on number of parent meshes uploaded per call to pollSplitResults.
+// Each parent produces 4 child meshes, so the per-frame upload work is bounded
+// at 4*MAX_UPLOADS_PER_FRAME = 32 transfer-buffer fills + pool allocations.
+// If the result queue has more pending parents than this, the tail stays queued
+// and is drained over subsequent frames.  Prevents single-frame stalls when
+// workers produce results faster than the main thread can upload (observed
+// during rapid descent into high-LOD near-surface flight).
+inline constexpr int   MAX_UPLOADS_PER_FRAME = 8;        // cap on parent meshes uploaded per frame
 inline constexpr int   NUM_MESH_WORKERS     = 8;         // background mesh gen threads
 inline constexpr float SUN_ORBIT_SPEED      = 0.6f;
 inline constexpr float CAMERA_SPEED        = 100.0f;  

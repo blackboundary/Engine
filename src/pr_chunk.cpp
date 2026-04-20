@@ -381,18 +381,30 @@ void freeChunkSubtree(Chunk* c) {
     if (!c->isLeaf)
         for (int i = 0; i < 4; i++) { freeChunkSubtree(c->children[i]); c->children[i] = nullptr; }
     releaseMeshBuffers(c);
+    // Count every Chunk deletion that flows through a merge / subtree free
+    // so the frame breakdown can show cascade depth at high LOD.
+    g_frameStats.freedChunkCount++;
     delete c;
 }
 
 // Merge: cancel pending background splits, release GPU buffers, free subtree.
 // Parent keeps its own mesh (drawn until split completes later).
 void merge(Chunk* c) {
+    // Accumulate merge() wall-clock time into the per-frame breakdown so we
+    // can attribute near-surface stalls to the synchronous subtree free path.
+    uint64_t mergeStart = SDL_GetPerformanceCounter();
+    g_frameStats.mergeCount++;
+
     if (c->pendingSplit) {
         // Cancel the in-flight split by removing its gen from the validity
         // set.  The stale result will be discarded on arrival.
         g_validSplitGens.erase(c->pendingSplitGen);
         c->pendingSplit    = false;
         c->pendingSplitGen = 0;
+
+        uint64_t mergeEnd = SDL_GetPerformanceCounter();
+        g_frameStats.timeMergeMs += static_cast<float>(
+            (mergeEnd - mergeStart) * 1000.0 / SDL_GetPerformanceFrequency());
         return;  // no children yet — just cancel the request
     }
     for (int i = 0; i < 4; i++) {
@@ -400,6 +412,10 @@ void merge(Chunk* c) {
         c->children[i] = nullptr;
     }
     c->isLeaf = true;
+
+    uint64_t mergeEnd = SDL_GetPerformanceCounter();
+    g_frameStats.timeMergeMs += static_cast<float>(
+        (mergeEnd - mergeStart) * 1000.0 / SDL_GetPerformanceFrequency());
 }
 
 static float chunkDistSq(Chunk* c, const FrameContext& ctx) {

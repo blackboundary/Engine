@@ -187,6 +187,12 @@ int main(int, char**)
     float peakUpdateMs  = 0.0f;
     float peakSubmitMs  = 0.0f;
     float peakUploadMs  = 0.0f;
+    float peakMergeMs       = 0.0f;
+    int   peakMergeCount    = 0;
+    int   peakFreedCount    = 0;
+    int   peakQueuePending  = 0;
+    int   peakQueueReady    = 0;
+    int   peakQueueUploaded = 0;
 
     // ── Benchmark state ───────────────────────────────────────────────────────
     enum class BenchState { Idle, Waiting, Sampling, Done };
@@ -214,6 +220,9 @@ int main(int, char**)
         // measurement so the budget headroom calculation can use it as a predictor.
         float prevUpdateMs = g_frameStats.timeUpdateMs;
         g_frameStats.reset();
+        // Zero per-frame accumulators used by merge() / freeChunkSubtree() and
+        // the worker-queue snapshot, so they start at 0 every frame.
+        g_frameStats.resetFrameCounters();
 
         // Sun
         if (!g_sunPaused) g_sunAngle += static_cast<float>(dtSeconds) * SUN_ORBIT_SPEED;
@@ -455,6 +464,23 @@ int main(int, char**)
         if (g_frameStats.timeSubmitMs  > peakSubmitMs)  peakSubmitMs  = g_frameStats.timeSubmitMs;
         if (g_frameStats.timeUploadMs  > peakUploadMs)  peakUploadMs  = g_frameStats.timeUploadMs;
 
+        // Snapshot worker queue state for the breakdown (cheap — two mutex
+        // acquires) and track per-window peaks.  queueUploaded reflects the
+        // last pollSplitResults call (i.e. previous frame since poll runs
+        // post-sleep); queuePending/queueReady are instantaneous snapshots.
+        {
+            WorkerStats ws = workerGetStats();
+            g_frameStats.queuePending  = ws.pendingRequests;
+            g_frameStats.queueReady    = ws.readyResults;
+            g_frameStats.queueUploaded = ws.uploadsThisFrame;
+        }
+        if (g_frameStats.timeMergeMs     > peakMergeMs)       peakMergeMs       = g_frameStats.timeMergeMs;
+        if (g_frameStats.mergeCount      > peakMergeCount)    peakMergeCount    = g_frameStats.mergeCount;
+        if (g_frameStats.freedChunkCount > peakFreedCount)    peakFreedCount    = g_frameStats.freedChunkCount;
+        if (g_frameStats.queuePending    > peakQueuePending)  peakQueuePending  = g_frameStats.queuePending;
+        if (g_frameStats.queueReady      > peakQueueReady)    peakQueueReady    = g_frameStats.queueReady;
+        if (g_frameStats.queueUploaded   > peakQueueUploaded) peakQueueUploaded = g_frameStats.queueUploaded;
+
         // Title bar stats + frame breakdown
         titleFrames++;
         if (titleAccum >= 500.0) {
@@ -480,11 +506,25 @@ int main(int, char**)
             std::printf("  other:   %5.2f ms  (input/player/camera/etc — untimed)\n", other);
             std::printf("  wall:    %5.2f ms / %.1f ms budget  (full CPU frame, pre-sleep)\n",
                         g_frameStats.timeWallMs, budget);
+            std::printf("  merge:   %5.2f ms  (merges=%d freedChunks=%d)\n",
+                        g_frameStats.timeMergeMs,
+                        g_frameStats.mergeCount,
+                        g_frameStats.freedChunkCount);
+            std::printf("  queues:  req=%d  ready=%d  uploaded=%d  (worker snapshot / uploads last frame)\n",
+                        g_frameStats.queuePending,
+                        g_frameStats.queueReady,
+                        g_frameStats.queueUploaded);
             std::printf("  peak wall %5.2f ms  acq %5.2f ms  upd %5.2f ms  sub %5.2f ms  upl %5.2f ms\n",
                         peakWallMs, peakAcquireMs, peakUpdateMs, peakSubmitMs, peakUploadMs);
+            std::printf("  peak merge %5.2f ms  merges=%d  freed=%d  q.ready=%d  q.pending=%d  q.upl=%d\n",
+                        peakMergeMs, peakMergeCount, peakFreedCount,
+                        peakQueueReady, peakQueuePending, peakQueueUploaded);
             std::printf("=======================\n");
 
             peakWallMs = peakAcquireMs = peakUpdateMs = peakSubmitMs = peakUploadMs = 0.0f;
+            peakMergeMs = 0.0f;
+            peakMergeCount = peakFreedCount = 0;
+            peakQueuePending = peakQueueReady = peakQueueUploaded = 0;
 
             // LOD convergence state
             int lodBacklog = wStats.pendingRequests + wStats.readyResults;
