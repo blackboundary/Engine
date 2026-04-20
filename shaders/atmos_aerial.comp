@@ -1,0 +1,119 @@
+// ============================================================================
+// atmos_aerial.comp — Aerial-Perspective 3D LUT builder
+//   RGBA16F 3D texture storing (in-scatter.rgb, transmittance) along the view
+//   ray at sampled depths.  Terrain fragment shader samples at the fragment's
+//   screen UV + linear depth to apply fog/scattering in a single lookup.
+//
+// PARAMETERISATION
+//   u,v : screen UV (matches sky-view LUT & fragment shader)
+//   w   : linear depth slice 0..1  →  t = w · LUT_AERIAL_MAX_DIST
+//
+// RESOURCE LAYOUT
+//   set=0, binding=0 : sampler2D transSampler
+//   set=1, binding=0 : rgba16f image3D aerialLUT (write-only)
+//   set=2, binding=0 : AtmosParams UBO  (same layout as atmos_sky.comp)
+//
+// DISPATCH: LUT_AERIAL_W / 8 × LUT_AERIAL_H / 8 × LUT_AERIAL_D
+// ============================================================================
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "atmos_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D transSampler;
+layout(set = 1, binding = 0, rgba16f) uniform writeonly image3D aerialLUT;
+
+layout(set = 2, binding = 0) uniform AtmosParams {
+    vec4 camPlanet;
+    vec4 sunDir;
+    vec4 camRight;
+    vec4 camUp;
+    vec4 camFwd;
+    vec4 planetParams;
+    vec4 rayleighBeta;
+    vec4 mieParams;      // x=g, y=exposure, z=sunIntensity, w=maxDist
+};
+
+vec3 sampleTransmittance(float r, float mu, float Rp, float Ra) {
+    vec2 uv = transLUT_encode(r, mu, Rp, Ra);
+    return texture(transSampler, uv).rgb;
+}
+
+void main() {
+    ivec3 vox  = ivec3(gl_GlobalInvocationID.xyz);
+    ivec3 size = imageSize(aerialLUT);
+    if (vox.x >= size.x || vox.y >= size.y || vox.z >= size.z) return;
+
+    vec3 uvw = (vec3(vox) + 0.5) / vec3(size);
+    vec2 ndc = uvw.xy * 2.0 - 1.0;
+    float slice = uvw.z;                    // 0..1
+
+    vec3 rd = normalize(camFwd.xyz + camRight.xyz * ndc.x + camUp.xyz * ndc.y);
+    vec3 ro = camPlanet.xyz;
+    vec3 L  = sunDir.xyz;
+
+    float Rp = planetParams.x;
+    float Ra = planetParams.y;
+    float Hr = planetParams.z;
+    float Hm = planetParams.w;
+
+    float maxDist = mieParams.w;
+    float tEnd    = slice * maxDist;
+
+    // Clamp to atmosphere shell — beyond the shell there is no scattering.
+    vec2 atmos = raySphere(ro, rd, Ra);
+    if (atmos.y > 0.0) tEnd = min(tEnd, atmos.y);
+    if (tEnd <= 0.0) {
+        imageStore(aerialLUT, vox, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec3  betaR = rayleighBeta.xyz;
+    float betaM = rayleighBeta.w;
+    float g     = mieParams.x;
+    float sunI  = mieParams.z;
+
+    float mu = dot(rd, L);
+    float phR = phaseRayleigh(mu);
+    float phM = phaseMie(mu, g);
+
+    // Fewer march steps per slice — low-frequency data, smoothed by 3D
+    // interpolation.  Baked constant, must match LUT_AERIAL_MARCH.
+    const int N = 24;
+    float stepLen = tEnd / float(N);
+
+    vec2 accOD = vec2(0.0);
+    vec3 sumR  = vec3(0.0);
+    vec3 sumM  = vec3(0.0);
+
+    for (int i = 0; i < N; ++i) {
+        float t = (float(i) + 0.5) * stepLen;
+        vec3  p = ro + rd * t;
+        float r = length(p);
+        float h = r - Rp;
+
+        vec2 d = density(h, Hr, Hm);
+        accOD += d * stepLen;
+
+        vec3 tauV = betaR * accOD.x + vec3(betaM * 1.1) * accOD.y;
+        vec3 trV  = exp(-tauV);
+
+        float muSun = dot(normalize(p), L);
+        vec3  trS   = sampleTransmittance(r, muSun, Rp, Ra);
+
+        vec3 visibility = trV * trS;
+        sumR += visibility * d.x * stepLen;
+        sumM += visibility * d.y * stepLen;
+    }
+
+    vec3 inScatter = sunI * (phR * betaR * sumR + phM * betaM * sumM);
+
+    // Transmittance from camera to the end of this slice — used to attenuate
+    // the surface radiance in the terrain shader.
+    vec3 tauEnd = betaR * accOD.x + vec3(betaM * 1.1) * accOD.y;
+    float trEnd = exp(-dot(tauEnd, vec3(0.333333))); // scalar avg, luminance-like
+
+    imageStore(aerialLUT, vox, vec4(inScatter, trEnd));
+}

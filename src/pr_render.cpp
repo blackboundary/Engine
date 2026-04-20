@@ -22,6 +22,7 @@
 #include "pr_terrain.h"
 #include "pr_noise.h"
 #include "pr_config.h"
+#include "pr_atmos.h"
 #include <SDL3/SDL.h>
 #include <fstream>
 #include <cstdio>
@@ -166,6 +167,9 @@ void drawPlanet(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, float aspect
     fubo.baseColor[0] = 0; fubo.baseColor[1] = 0; fubo.baseColor[2] = 0; fubo.baseColor[3] = 0;
     SDL_PushGPUVertexUniformData(cmd, 0, &fubo, sizeof(fubo));
 
+    // Bind aerial-perspective LUT + frag UBO for terrain (set=2, set=3).
+    atmosBindForTerrain(pass, cmd);
+
     for (auto r : roots) drawChunk(pass, cmd, aspect, r, ctx);
 }
 
@@ -232,7 +236,8 @@ void drawPlayer(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, float aspect
 }
 
 // ── Shader loading ────────────────────────────────────────────────────────────
-SDL_GPUShader* loadShader(const char* path, SDL_GPUShaderStage stage, Uint32 numUniformBuffers) {
+SDL_GPUShader* loadShader(const char* path, SDL_GPUShaderStage stage,
+                          Uint32 numUniformBuffers, Uint32 numSamplers) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file.is_open()) { std::fprintf(stderr, "Failed to open shader file: %s\n", path); return nullptr; }
     size_t size = static_cast<size_t>(file.tellg());
@@ -248,6 +253,7 @@ SDL_GPUShader* loadShader(const char* path, SDL_GPUShaderStage stage, Uint32 num
     info.format = SDL_GPU_SHADERFORMAT_SPIRV;
     info.stage = stage;
     info.num_uniform_buffers = numUniformBuffers;
+    info.num_samplers = numSamplers;
     SDL_GPUShader* shader = SDL_CreateGPUShader(g_gpu.device, &info);
     if (!shader) std::fprintf(stderr, "SDL_CreateGPUShader failed for %s: %s\n", path, SDL_GetError());
     return shader;
@@ -256,8 +262,10 @@ SDL_GPUShader* loadShader(const char* path, SDL_GPUShaderStage stage, Uint32 num
 // ── Pipeline creation ─────────────────────────────────────────────────────────
 // Vertex shader now uses 2 uniform buffer slots (FrameUBO + ChunkUBO).
 bool createPipelines(SDL_GPUTextureFormat format) {
-    SDL_GPUShader* vs = loadShader("shaders/vert.spv", SDL_GPU_SHADERSTAGE_VERTEX, 2);
-    SDL_GPUShader* fs = loadShader("shaders/frag.spv", SDL_GPU_SHADERSTAGE_FRAGMENT);
+    // vert: 2 UBOs (FrameUBO, ChunkUBO)
+    // frag: 1 UBO (AerialParams) + 1 sampler (sampler3D aerialLUT)
+    SDL_GPUShader* vs = loadShader("shaders/vert.spv", SDL_GPU_SHADERSTAGE_VERTEX,   2, 0);
+    SDL_GPUShader* fs = loadShader("shaders/frag.spv", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1);
     if (!vs || !fs) {
         if (vs) SDL_ReleaseGPUShader(g_gpu.device, vs);
         if (fs) SDL_ReleaseGPUShader(g_gpu.device, fs);

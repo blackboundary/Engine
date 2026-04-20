@@ -1,0 +1,125 @@
+// ============================================================================
+// atmos_sky.comp — Sky-View LUT builder
+//   2D LUT: screen-UV → sky radiance for the current frame.
+//   One primary ray-march per LUT texel; the inner sun-transmittance sampling
+//   that used to cost 8× per inner step is now a single transmittance-LUT
+//   texture fetch.
+//
+// RESOURCE LAYOUT
+//   set=0, binding=0 : sampler2D transSampler  (transmittance LUT)
+//   set=1, binding=0 : rgba16f image2D skyLUT  (write-only output)
+//   set=2, binding=0 : AtmosParams UBO
+//
+// DISPATCH: LUT_SKY_W / 8  ×  LUT_SKY_H / 8  ×  1
+// ============================================================================
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "atmos_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D transSampler;
+layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D skyLUT;
+
+layout(set = 2, binding = 0) uniform AtmosParams {
+    vec4 camPlanet;      // xyz = camera pos in planet frame (planet centre = 0)
+    vec4 sunDir;         // xyz = sun direction (world-aligned with planet frame)
+    vec4 camRight;       // xyz = camera right   · tan(hfov/2)
+    vec4 camUp;          // xyz = camera up      · tan(vfov/2)
+    vec4 camFwd;         // xyz = camera forward
+    vec4 planetParams;   // x=Rp, y=Ra, z=Hr, w=Hm
+    vec4 rayleighBeta;   // xyz=βR, w=βM
+    vec4 mieParams;      // x=g, y=exposure, z=sunIntensity, w=unused
+};
+
+vec3 sampleTransmittance(float r, float mu, float Rp, float Ra) {
+    vec2 uv = transLUT_encode(r, mu, Rp, Ra);
+    return texture(transSampler, uv).rgb;
+}
+
+void main() {
+    ivec2 pix  = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(skyLUT);
+    if (pix.x >= size.x || pix.y >= size.y) return;
+
+    // Screen UV mapped to the same full-screen triangle that sky_frag uses.
+    vec2 uv  = (vec2(pix) + 0.5) / vec2(size);
+    vec2 ndc = uv * 2.0 - 1.0;
+
+    // View ray reconstruction.  Matches the pre-LUT sky shader convention:
+    // +ndc.y → +camera-up, +ndc.x → +camera-right.
+    vec3 rd = normalize(camFwd.xyz + camRight.xyz * ndc.x + camUp.xyz * ndc.y);
+    vec3 ro = camPlanet.xyz;
+    vec3 L  = sunDir.xyz;
+
+    float Rp = planetParams.x;
+    float Ra = planetParams.y;
+    float Hr = planetParams.z;
+    float Hm = planetParams.w;
+
+    // Shift the ray to start at the atmosphere boundary if the camera is
+    // outside the shell (e.g. high-altitude fly-overs), otherwise start at
+    // the camera.
+    vec2 atmos = raySphere(ro, rd, Ra);
+    if (atmos.y <= 0.0) {
+        // Ray misses the atmosphere entirely.
+        imageStore(skyLUT, pix, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+    float tStart = max(0.0, atmos.x);
+    float tEnd   = atmos.y;
+
+    // If the ray also hits the planet, integrate only up to the planet.
+    vec2 planet = raySphere(ro, rd, Rp);
+    if (planet.y > 0.0 && planet.x > 0.0) {
+        tEnd = min(tEnd, planet.x);
+    }
+    if (tEnd <= tStart) {
+        imageStore(skyLUT, pix, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec3  betaR = rayleighBeta.xyz;
+    float betaM = rayleighBeta.w;
+    float g     = mieParams.x;
+    float sunI  = mieParams.z;
+
+    float mu = dot(rd, L);
+    float phR = phaseRayleigh(mu);
+    float phM = phaseMie(mu, g);
+
+    const int N = 32;                         // primary samples
+    float stepLen = (tEnd - tStart) / float(N);
+
+    vec2 accOD  = vec2(0.0);                  // accumulated (Rayleigh, Mie) OD
+    vec3 sumR   = vec3(0.0);
+    vec3 sumM   = vec3(0.0);
+
+    for (int i = 0; i < N; ++i) {
+        float t = tStart + (float(i) + 0.5) * stepLen;
+        vec3  p = ro + rd * t;
+        float r = length(p);
+        float h = r - Rp;
+
+        vec2  d   = density(h, Hr, Hm);
+        accOD += d * stepLen;
+
+        // Transmittance from camera to p (Rayleigh + Mie).
+        vec3 tauV = betaR * accOD.x + vec3(betaM * 1.1) * accOD.y;
+        vec3 trV  = exp(-tauV);
+
+        // Transmittance from p toward the sun — one LUT fetch.  If the sun
+        // is below the horizon at p, the LUT already returns ~0.
+        float muSun = dot(normalize(p), L);
+        vec3  trS   = sampleTransmittance(r, muSun, Rp, Ra);
+
+        vec3 visibility = trV * trS;
+        sumR += visibility * d.x * stepLen;
+        sumM += visibility * d.y * stepLen;
+    }
+
+    vec3 radiance = sunI * (phR * betaR * sumR + phM * betaM * sumM);
+
+    imageStore(skyLUT, pix, vec4(radiance, 1.0));
+}
