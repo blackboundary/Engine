@@ -238,6 +238,10 @@ int main(int, char**)
     float peakUpdVisMs         = 0.0f;  // update() isChunkVisible() sub-phase
     float peakUpdFracMs        = 0.0f;  // update() chunkScreenFraction() sub-phase
     int   peakUpdVisits        = 0;     // update() invocation count
+    // Sub-breakdown of 'rest' residual (rest = upd - vis - frac - mrg).
+    float peakUpdReqSplitMs    = 0.0f;  // update() requestSplit() sub-phase
+    int   peakUpdReqSplitCount = 0;     // update() requestSplit() call count
+    float peakUpdSortMs        = 0.0f;  // update() sortChildrenByDistance() sub-phase
     int   peakQueuePending     = 0;
     int   peakQueueReady       = 0;
     int   peakQueueUploaded    = 0;
@@ -539,6 +543,9 @@ int main(int, char**)
         if (g_frameStats.updVisMs           > peakUpdVisMs)         peakUpdVisMs         = g_frameStats.updVisMs;
         if (g_frameStats.updFracMs          > peakUpdFracMs)        peakUpdFracMs        = g_frameStats.updFracMs;
         if (g_frameStats.updVisits          > peakUpdVisits)        peakUpdVisits        = g_frameStats.updVisits;
+        if (g_frameStats.updReqSplitMs      > peakUpdReqSplitMs)    peakUpdReqSplitMs    = g_frameStats.updReqSplitMs;
+        if (g_frameStats.updReqSplitCount   > peakUpdReqSplitCount) peakUpdReqSplitCount = g_frameStats.updReqSplitCount;
+        if (g_frameStats.updSortMs          > peakUpdSortMs)        peakUpdSortMs        = g_frameStats.updSortMs;
         if (g_frameStats.queuePending       > peakQueuePending)     peakQueuePending     = g_frameStats.queuePending;
         if (g_frameStats.queueReady         > peakQueueReady)       peakQueueReady       = g_frameStats.queueReady;
         if (g_frameStats.queueUploaded      > peakQueueUploaded)    peakQueueUploaded    = g_frameStats.queueUploaded;
@@ -591,6 +598,33 @@ int main(int, char**)
                     peakWallMs, peakAcquireMs, peakUpdateMs, peakSubmitMs, peakUploadMs);
             mprintf("  peak upd %5.2f ms   vis %5.2f  frac %5.2f  visits=%d\n",
                     peakUpdateMs, peakUpdVisMs, peakUpdFracMs, peakUpdVisits);
+            {
+                // 'rest' breakdown: peak residual is bounded above by peak_upd -
+                // peak_vis - peak_frac - peak_merge (peaks may be from different
+                // frames, so treat as a ceiling, not an identity).
+                float restCeil = peakUpdateMs - peakUpdVisMs - peakUpdFracMs - peakMergeMs;
+                if (restCeil < 0.0f) restCeil = 0.0f;
+                float restOther = restCeil - peakUpdReqSplitMs - peakUpdSortMs;
+                if (restOther < 0.0f) restOther = 0.0f;
+                mprintf("  peak rest%5.2f ms   reqSplit %5.2f (%d calls)  sort %5.2f  other %5.2f\n",
+                        restCeil, peakUpdReqSplitMs, peakUpdReqSplitCount,
+                        peakUpdSortMs, restOther);
+            }
+            {
+                // Paired avg-frame numbers so we can see the steady-state share
+                // alongside the peaks.  No peak/paired ambiguity here — these
+                // are all from the same frame (last one of the 500 ms window).
+                float rest = g_frameStats.timeUpdateMs
+                           - g_frameStats.updVisMs
+                           - g_frameStats.updFracMs
+                           - g_frameStats.timeMergeMs;
+                if (rest < 0.0f) rest = 0.0f;
+                float restOther = rest - g_frameStats.updReqSplitMs - g_frameStats.updSortMs;
+                if (restOther < 0.0f) restOther = 0.0f;
+                mprintf("  rest:    %5.2f ms  (reqSplit %5.2f ms / %d calls   sort %5.2f ms   other %5.2f ms)\n",
+                        rest, g_frameStats.updReqSplitMs, g_frameStats.updReqSplitCount,
+                        g_frameStats.updSortMs, restOther);
+            }
             mprintf("  peak merge %5.2f ms  merges=%d  enq=%d  del=%d  queue=%d  q.ready=%d  q.pending=%d  q.upl=%d\n",
                     peakMergeMs, peakMergeCount, peakFreedCount,
                     peakDeletionsCount, peakDeletionQueueDep,
@@ -604,6 +638,8 @@ int main(int, char**)
             peakDeletionsCount = peakDeletionQueueDep = 0;
             peakUpdVisMs = peakUpdFracMs = 0.0f;
             peakUpdVisits = 0;
+            peakUpdReqSplitMs = peakUpdSortMs = 0.0f;
+            peakUpdReqSplitCount = 0;
             peakQueuePending = peakQueueReady = peakQueueUploaded = 0;
 
             // LOD convergence state

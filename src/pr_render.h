@@ -95,6 +95,16 @@ struct FrameStats {
     float updFracMs         = 0.0f;  // time in chunkScreenFraction() (math + altitude boost)
     int   updVisits         = 0;     // number of update() invocations (live chunk count)
 
+    // Sub-breakdown of the 'rest' residual (= timeUpdateMs - updVisMs -
+    // updFracMs - timeMergeMs).  Wired in pr_chunk.cpp update().  Captures
+    // the two identifiable sub-phases inside the residual so we can tell
+    // apart LOD decision churn (requestSplit calls) from traversal
+    // overhead (child-sort + recursion).  The true 'other' residual is
+    // whatever is left after subtracting reqSplit + sort.
+    float updReqSplitMs     = 0.0f;  // time inside requestSplit() calls this frame
+    int   updReqSplitCount  = 0;     // number of requestSplit() calls this frame
+    float updSortMs         = 0.0f;  // time inside sortChildrenByDistance() calls this frame
+
     // Worker-queue snapshot (filled in from workerGetStats() near end of frame).
     int   queuePending      = 0;     // request queue size (worker input)
     int   queueReady        = 0;     // result queue size (awaiting upload)
@@ -113,6 +123,8 @@ struct FrameStats {
         deletionsThisFrame = deletionQueueDepth = 0;
         updVisMs = updFracMs = 0.0f;
         updVisits = 0;
+        updReqSplitMs = updSortMs = 0.0f;
+        updReqSplitCount = 0;
         queuePending = queueReady = queueUploaded = 0;
     }
 };
