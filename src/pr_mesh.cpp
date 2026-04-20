@@ -145,11 +145,21 @@ void freeMeshSlot(Mesh& mesh) {
     mesh.slot = {};
 }
 
+// Live-slot ratio assuming the caller already holds g_meshPool.mutex.  Extracted
+// so printMeshPoolStats can compute utilization under its own lock without
+// re-entering the non-recursive mutex (which would deadlock the main thread).
+static float meshPoolUtilizationLocked() {
+    uint32_t bumped = g_meshPool.usedVertices / CHUNK_VERT_COUNT;
+    uint32_t freed  = static_cast<uint32_t>(g_meshPool.freeSlots.size());
+    uint32_t live   = (bumped > freed) ? (bumped - freed) : 0;
+    return static_cast<float>(live) / static_cast<float>(POOL_MAX_CHUNKS);
+}
+
 // ── printMeshPoolStats ────────────────────────────────────────────────────────
 void printMeshPoolStats() {
     std::lock_guard<std::mutex> lock(g_meshPool.mutex);
     uint32_t freeCount = static_cast<uint32_t>(g_meshPool.freeSlots.size());
-    float util = meshPoolUtilization();
+    float util = meshPoolUtilizationLocked();
     const char* warn = util > 0.95f ? " [CRITICAL]" : util > 0.80f ? " [WARNING]" : "";
     std::printf("\n=== MeshPool Stats ===\n");
     std::printf("  utilization: %d%%%s\n", static_cast<int>(util * 100.0f + 0.5f), warn);
@@ -170,10 +180,7 @@ void printMeshPoolStats() {
 
 float meshPoolUtilization() {
     std::lock_guard<std::mutex> lock(g_meshPool.mutex);
-    uint32_t bumped = g_meshPool.usedVertices / CHUNK_VERT_COUNT;
-    uint32_t freed  = static_cast<uint32_t>(g_meshPool.freeSlots.size());
-    uint32_t live   = (bumped > freed) ? (bumped - freed) : 0;
-    return static_cast<float>(live) / static_cast<float>(POOL_MAX_CHUNKS);
+    return meshPoolUtilizationLocked();
 }
 
 // ── MeshPool::validate ────────────────────────────────────────────────────────
