@@ -26,6 +26,7 @@
 #include "pr_chunk.h"
 #include "pr_worker.h"
 #include "pr_render.h"
+#include "pr_atmos.h"
 #include "pr_config.h"
 
 #include <SDL3/SDL.h>
@@ -120,6 +121,9 @@ int main(int, char**)
 
     if (!initRender())
         std::fprintf(stderr, "initRender failed: mesh pool could not be created.\n");
+
+    if (!initAtmos(swapFormat))
+        std::fprintf(stderr, "initAtmos failed: sky/terrain atmosphere disabled.\n");
 
     // Create depth texture
     {
@@ -360,6 +364,14 @@ int main(int, char**)
         { std::fprintf(stderr, "SDL_AcquireGPUSwapchainTexture failed: %s\n", SDL_GetError()); SDL_CancelGPUCommandBuffer(cmd); break; }
         if (!swap) { SDL_SubmitGPUCommandBuffer(cmd); continue; }
 
+        // Build per-frame atmosphere LUTs (sky-view + aerial-perspective).
+        // Must run OUTSIDE the render pass and BEFORE any draw that samples
+        // them, since SDL3 GPU requires pass balance.
+        {
+            float aspect = static_cast<float>(SCREEN_WIDTH) / static_cast<float>(SCREEN_HEIGHT);
+            atmosUpdatePerFrame(cmd, aspect, ctx);
+        }
+
         SDL_GPUColorTargetInfo colorTarget{};
         colorTarget.texture = swap;
         colorTarget.clear_color = {0.02f, 0.04f, 0.08f, 1.0f};
@@ -382,6 +394,7 @@ int main(int, char**)
             float aspect = static_cast<float>(SCREEN_WIDTH) / static_cast<float>(SCREEN_HEIGHT);
             drawPlanet(pass, cmd, aspect, ctx);
             drawPlayer(pass, cmd, aspect, ctx);
+            drawSky(pass, cmd, aspect, ctx);
         }
 
         SDL_EndGPURenderPass(pass);
@@ -512,6 +525,7 @@ int main(int, char**)
     }
 
     stopMeshWorker();
+    destroyAtmos();
     destroyRender();
     if (g_gpu.depthTexture) SDL_ReleaseGPUTexture(g_gpu.device, g_gpu.depthTexture);
     if (g_gpu.fillPipeline) SDL_ReleaseGPUGraphicsPipeline(g_gpu.device, g_gpu.fillPipeline);

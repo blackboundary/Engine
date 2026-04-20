@@ -129,7 +129,8 @@ bool initRender();
 void destroyRender();
 
 // ── GPU setup ────────────────────────────────────────────────────────────────
-SDL_GPUShader* loadShader(const char* path, SDL_GPUShaderStage stage, Uint32 numUniformBuffers = 0);
+SDL_GPUShader* loadShader(const char* path, SDL_GPUShaderStage stage,
+                          Uint32 numUniformBuffers = 0, Uint32 numSamplers = 0);
 bool createPipelines(SDL_GPUTextureFormat format);
 void updateDepthTextureUponWindowResize(SDL_GPUTexture** depthTexture, SDL_GPUDevice* device, bool windowSizeChanged);
 
