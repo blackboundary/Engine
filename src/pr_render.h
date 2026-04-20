@@ -85,6 +85,12 @@ struct FrameStats {
     // Deferred-deletion stats (filled in by processDeferredDeletions).
     int   deletionsThisFrame = 0;    // chunks actually deleted this frame
     int   deletionQueueDepth = 0;    // chunks still queued for deletion at end of frame
+    // Wall-clock time spent inside processDeferredDeletions this frame.
+    // Deliberately NOT folded into timeUpdateMs: LOD churn under rapid
+    // mouse-look produces deletion bursts whose CRT heap-free cost was
+    // previously invisible because it landed in the untimed 'rest' residual
+    // of update().  Separating it out gives a clean per-phase number.
+    float timeDeletionsMs    = 0.0f;
 
     // LOD update() sub-phase breakdown — wired inside pr_chunk.cpp
     // update().  Accumulated across all recursive calls this frame;
@@ -121,6 +127,7 @@ struct FrameStats {
         timeMergeMs = 0.0f;
         mergeCount = freedChunkCount = 0;
         deletionsThisFrame = deletionQueueDepth = 0;
+        timeDeletionsMs = 0.0f;
         updVisMs = updFracMs = 0.0f;
         updVisits = 0;
         updReqSplitMs = updSortMs = 0.0f;
