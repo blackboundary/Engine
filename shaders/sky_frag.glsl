@@ -75,7 +75,8 @@ vec3 scatter(vec3 ro, vec3 rd, float tStart, float tEnd, vec3 L, float jitter) {
     float betaMieExt   = betaMieScat * 1.1;
     float g     = mieParams.x;
     int   N     = int(mieParams.z);
-    int   Ns    = int(mieParams.w);
+    // mieParams.w (Ns, legacy secondary sample count) is ignored — the
+    // sun-ray optical depth is now a runtime closed form (opticalDepthAnalytical).
 
     float totalLen = tEnd - tStart;
     float invN     = 1.0 / float(N);
@@ -110,8 +111,7 @@ vec3 scatter(vec3 ro, vec3 rd, float tStart, float tEnd, vec3 L, float jitter) {
         // Planet shadow: skip the secondary ray + scattering source.
         if (t > shadow.x && t < shadow.y) continue;
 
-        vec2  atmosHit = raySphere(p, L, Ra);
-        vec2  odLight  = opticalDepth(p, L, atmosHit.y, Rp, Hr, Hm, Ns);
+        vec2  odLight = opticalDepthAnalytical(p, L, Rp, Hr, Hm);
         vec3  tauR = betaR            * (odPrimary.x + odLight.x);
         vec3  tauM = vec3(betaMieExt) * (odPrimary.y + odLight.y);
         vec3  transmittance = exp(-(tauR + tauM));
