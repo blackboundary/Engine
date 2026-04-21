@@ -59,7 +59,8 @@ struct AtmosUBO {
                            // w   = sun intensity
     float planetParams[4]; // x = planetR, y = atmosTopR, z = rayleighH, w = mieH
     float rayleighBeta[4]; // xyz = Rayleigh β₀ per metre,
-                           // w   = Mie extinction β₀ per metre (β_mie · 1.1)
+                           // w   = Mie scattering β₀ per metre
+                           //       (extinction = β_scat · 1.1, derived in shader)
     float mieParams[4];    // x = mie g, y = exposure, z = viewSamples, w = lightSamples
 };
 

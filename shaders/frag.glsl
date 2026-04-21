@@ -33,7 +33,7 @@ layout(set = 3, binding = 0) uniform AtmosUBO {
     vec4 camPlanet;
     vec4 sunDir;
     vec4 planetParams;
-    vec4 rayleighBeta;   // xyz = Rayleigh β₀ per metre, w = Mie extinction β₀ (β_mie · 1.1)
+    vec4 rayleighBeta;   // xyz = Rayleigh β₀ per metre, w = Mie scattering β₀ (extinction = β_scat · 1.1)
     vec4 mieParams;
 };
 
@@ -55,7 +55,10 @@ Aerial aerialPerspective(vec3 ro, vec3 rd, float tMax, vec3 L) {
     float Hr = planetParams.z;
     float Hm = planetParams.w;
     vec3  betaR        = rayleighBeta.xyz;
-    float betaMieExt   = rayleighBeta.w;
+    // Mie scattering vs extinction: extinction is ~10% greater than scattering.
+    // Hoisted once per pixel so the per-sample tauM term avoids the multiply.
+    float betaMieScat  = rayleighBeta.w;
+    float betaMieExt   = betaMieScat * 1.1;
     float g     = mieParams.x;
     int   N     = int(mieParams.z);
     int   Ns    = int(mieParams.w);
@@ -101,8 +104,10 @@ Aerial aerialPerspective(vec3 ro, vec3 rd, float tMax, vec3 L) {
     }
 
     float mu = dot(rd, L);
+    // In-scatter source uses the *scattering* coefficient; the transmittance
+    // (tauToFrag below) uses the 1.1× extinction.
     vec3 inScatter = sunDir.w *
-        (sumR * betaR * phaseRayleigh(mu) + sumM * betaMieExt * phaseMie(mu, g));
+        (sumR * betaR * phaseRayleigh(mu) + sumM * betaMieScat * phaseMie(mu, g));
 
     vec3 tauToFrag = betaR * odPrimary.x + vec3(betaMieExt) * odPrimary.y;
     vec3 transmit  = exp(-tauToFrag);

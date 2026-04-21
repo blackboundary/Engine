@@ -38,7 +38,8 @@ layout(set = 3, binding = 0) uniform AtmosUBO {
     vec4 planetParams;  // x = planetRadius, y = atmosTopRadius,
                         // z = rayleighScaleH, w = mieScaleH
     vec4 rayleighBeta;  // xyz = Rayleigh β₀ per metre,
-                        // w   = Mie extinction β₀ per metre (β_mie · 1.1)
+                        // w   = Mie *scattering* β₀ per metre
+                        //       (extinction = β_scat · 1.1, derived once per pixel below)
     vec4 mieParams;     // x = mie g, y = exposure, z = viewSamples,
                         // w = lightSamples
 };
@@ -55,7 +56,10 @@ vec3 scatter(vec3 ro, vec3 rd, float tStart, float tEnd, vec3 L) {
     float Hr = planetParams.z;
     float Hm = planetParams.w;
     vec3  betaR        = rayleighBeta.xyz;
-    float betaMieExt   = rayleighBeta.w;
+    // Mie scattering vs extinction: extinction is ~10% greater than scattering
+    // (Bruneton / Nishita tuning).  Hoist the product out of the per-sample loop.
+    float betaMieScat  = rayleighBeta.w;
+    float betaMieExt   = betaMieScat * 1.1;
     float g     = mieParams.x;
     int   N     = int(mieParams.z);
     int   Ns    = int(mieParams.w);
@@ -104,7 +108,9 @@ vec3 scatter(vec3 ro, vec3 rd, float tStart, float tEnd, vec3 L) {
     float mu = dot(rd, L);
     float pR = phaseRayleigh(mu);
     float pM = phaseMie(mu, g);
-    return sunDir.w * (sumR * betaR * pR + sumM * betaMieExt * pM);
+    // In-scatter source uses the *scattering* coefficient; only transmittance
+    // accumulation (tauM above) uses the 1.1× extinction.
+    return sunDir.w * (sumR * betaR * pR + sumM * betaMieScat * pM);
 }
 
 void main()
