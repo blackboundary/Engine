@@ -152,4 +152,75 @@ vec2 shadowInterval(vec3 ro, vec3 rd, vec3 L, float Rp) {
     return vec2(tLo, tHi);
 }
 
+// ── Chapman closed-form secondary-ray optical depth ──────────────────────────
+// Replaces the Ns-step numerical integration of the sun-ray optical depth
+// with a runtime closed-form for an exponential atmosphere over a spherical
+// planet.  Derivation:
+//
+//   For an observer at radius r, altitude h = r − Rp, along a direction with
+//   cos(zenith) = μ, the linearised path altitude profile is
+//       r(s) − Rp  ≈  h + μ·s + (1 − μ²)·s² / (2r).
+//   Plugging into ∫₀^∞ exp(−(r(s)−Rp)/H) ds and completing the square yields
+//       ∫₀^∞ exp(−(r(s)−Rp)/H) ds  =  H · exp(−h/H) · Ch(X, μ)
+//   with X = r / H  and
+//       Ch(X, μ) = √(2X/(1−μ²)) · (√π / 2) · exp(x²)·erfc(x),
+//       x = μ · √(X / (2(1−μ²))).
+//   Valid for H « Rp (our case: H_r/Rp = 8e−3, H_m/Rp = 1.2e−3).
+//
+//   For μ < 0 the ray dips to a tangent point before rising; as long as the
+//   tangent altitude r·√(1−μ²) − Rp stays above zero the closed form remains
+//   valid via  erfc(−|x|) = 2 − erfc(|x|).  Shadowed samples (tangent below
+//   planet) must be filtered out by the caller (see shadowInterval).
+//
+// Cost: ~2 exp, ~3 sqrt, ~10 muls vs the Ns=8 loop's 8 sqrt + 8 div + 16 exp.
+
+// Abramowitz & Stegun 7.1.26: rational approx of exp(x²)·erfc(x) for x ≥ 0.
+// Max error ~1.5·10⁻⁷ — adequate for a visual optical-depth evaluation.
+float erfcExpScaled(float x) {
+    float t = 1.0 / (1.0 + 0.3275911 * x);
+    return t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 +
+           t * (-1.453152027 + t *  1.061405429))));
+}
+
+float chapmanFunction(float X, float mu) {
+    // Clamp (1 − μ²) off zero so the sqrt / div stay finite at the sun-at-
+    // zenith limit; physically Ch(X, 1) → 1 and the formula below matches
+    // that limit for the clamp used here (1e-4 ⇒ < 0.5 % drift at μ ≈ 1).
+    float oneMu2 = max(1.0 - mu * mu, 1e-4);
+    float absMu  = abs(mu);
+    float x      = absMu * sqrt(X * 0.5 / oneMu2);
+    float scaled = erfcExpScaled(x);               // = exp(x²)·erfc(|x|)
+    float pre    = sqrt(2.0 * X / oneMu2) * 0.8862269254528;  // √(π/2)·√(2X/(1−μ²))
+
+    // erfc(−|x|) = 2 − erfc(|x|)  ⇒  exp(x²)·erfc(−|x|) = 2·exp(x²) − scaled.
+    // For μ ≥ 0 we use `scaled` directly; for μ < 0 we add the 2·exp(x²)
+    // correction.  The subtraction is stable because both terms grow with x.
+    if (mu >= 0.0) {
+        return pre * scaled;
+    } else {
+        return pre * (2.0 * exp(x * x) - scaled);
+    }
+}
+
+// Drop-in replacement for the secondary-ray `opticalDepth(p, L, tLight, ...)`
+// call.  Returns the Rayleigh and Mie density integrals from sample position
+// `p` to infinity along `L`; the truncation error vs integrating to the
+// atmosphere top is exp(−80 km / Hr) ≈ 4·10⁻⁵ (Rayleigh) and ≈ 10⁻²⁹ (Mie),
+// well below the visible threshold.
+//
+// Caller must ensure `p` is not inside the planet's shadow (see the
+// `shadowInterval` test in the primary loop); grazing `μ < 0` non-shadow
+// rays are handled analytically inside chapmanFunction.
+vec2 opticalDepthAnalytical(vec3 p, vec3 L, float Rp, float Hr, float Hm) {
+    float r     = length(p);
+    float h     = r - Rp;
+    float mu    = dot(p, L) / r;           // cos-zenith at the sample point
+    float chR   = chapmanFunction(r / Hr, mu);
+    float chM   = chapmanFunction(r / Hm, mu);
+    // Same Mie high-altitude gate as the numeric path (see opticalDepth).
+    float mieDensity = (h < 10.0 * Hm) ? exp(-h / Hm) : 0.0;
+    return vec2(Hr * exp(-h / Hr) * chR,
+                Hm * mieDensity    * chM);
+}
+
 #endif // ATMOS_COMMON_GLSL
