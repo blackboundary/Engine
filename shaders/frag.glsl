@@ -49,7 +49,11 @@ struct Aerial {
     vec3 transmittance;
 };
 
-Aerial aerialPerspective(vec3 ro, vec3 rd, float tMax, vec3 L) {
+// Sampling strategy mirrors the sky pass — see shaders/sky_frag.glsl for
+// rationale.  The only intentional difference is the *absence* of an early-
+// exit: aerial perspective needs the full primary-ray optical depth to
+// compute the correct `transmit` applied to the terrain surface.
+Aerial aerialPerspective(vec3 ro, vec3 rd, float tMax, vec3 L, float jitter) {
     float Rp = planetParams.x;
     float Ra = planetParams.y;
     float Hr = planetParams.z;
@@ -71,36 +75,43 @@ Aerial aerialPerspective(vec3 ro, vec3 rd, float tMax, vec3 L) {
         return Aerial(vec3(0.0), vec3(1.0));
     }
 
-    float segLen = (tEnd - tStart) / float(N);
-    float t = tStart + 0.5 * segLen;
+    float totalLen = tEnd - tStart;
+    float invN     = 1.0 / float(N);
 
     vec3 sumR = vec3(0.0);
     vec3 sumM = vec3(0.0);
     vec2 odPrimary = vec2(0.0);
 
+    // Analytical planet-shadow interval (see atmos_common.glsl / sky_frag.glsl).
+    vec2 shadow = shadowInterval(ro, rd, L, Rp);
+    float mieAltCutoff = 10.0 * Hm;
+
     for (int i = 0; i < N; ++i) {
+        float u      = (float(i) + jitter) * invN;
+        float segLen = 2.0 * u * totalLen * invN;
+        float t      = tStart + u * u * totalLen;
+
         vec3 p = ro + rd * t;
         float h = length(p) - Rp;
 
         float dR = exp(-h / Hr) * segLen;
-        float dM = exp(-h / Hm) * segLen;
         odPrimary.x += dR;
-        odPrimary.y += dM;
 
-        // Shadow test: skip samples where the planet blocks sunlight.
-        vec2 planetHit = raySphere(p, L, Rp);
-        bool shadowed  = (planetHit.x < planetHit.y && planetHit.x > 0.0);
-        if (!shadowed) {
-            vec2 hitLight = raySphere(p, L, Ra);
-            vec2 odLight  = opticalDepth(p, L, hitLight.y, Rp, Hr, Hm, Ns);
-            vec3 tauR = betaR            * (odPrimary.x + odLight.x);
-            vec3 tauM = vec3(betaMieExt) * (odPrimary.y + odLight.y);
-            vec3 transmittance = exp(-(tauR + tauM));
-            sumR += transmittance * dR;
-            sumM += transmittance * dM;
+        float dM = 0.0;
+        if (h < mieAltCutoff) {
+            dM = exp(-h / Hm) * segLen;
+            odPrimary.y += dM;
         }
 
-        t += segLen;
+        if (t > shadow.x && t < shadow.y) continue;
+
+        vec2 hitLight = raySphere(p, L, Ra);
+        vec2 odLight  = opticalDepth(p, L, hitLight.y, Rp, Hr, Hm, Ns);
+        vec3 tauR = betaR            * (odPrimary.x + odLight.x);
+        vec3 tauM = vec3(betaMieExt) * (odPrimary.y + odLight.y);
+        vec3 transmittance = exp(-(tauR + tauM));
+        sumR += transmittance * dR;
+        sumM += transmittance * dM;
     }
 
     float mu = dot(rd, L);
@@ -165,7 +176,9 @@ void main()
     float fragDist = length(fragViewRay);
     vec3  rd       = fragViewRay / fragDist;
 
-    Aerial ap = aerialPerspective(ro, rd, fragDist, L);
+    // Per-pixel start offset for the ray-march (IGN-based spatial dither).
+    float jitter = jitterIGN(gl_FragCoord.xy);
+    Aerial ap = aerialPerspective(ro, rd, fragDist, L, jitter);
 
     // Combine: surface colour filtered by transmittance plus in-scattered light.
     vec3 color = surface * ap.transmittance + ap.inScatter;
