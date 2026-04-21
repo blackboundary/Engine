@@ -31,6 +31,7 @@
 #include <SDL3/SDL.h>
 #include <cassert>
 #include <algorithm>
+#include <cstdio>
 
 extern Vec3 planetCenter;
 
@@ -60,6 +61,57 @@ static const float HORIZON_EPS = 1e-4f;
 // ── Split budget (module-local) ──────────────────────────────────────────────
 static int g_splitsThisFrame    = 0;
 static int g_splitsCapThisFrame = 16;
+
+// ── Chunk-frame counter (module-local) ───────────────────────────────────────
+// Incremented once per updatePlanet() call.  Used to detect stale per-frame
+// visibility caches — see Chunk::visibilityFrame in pr_chunk.h.
+static uint32_t g_chunkFrameId = 0;
+uint32_t chunkFrameId() { return g_chunkFrameId; }
+
+// ── Chunk corruption diagnostics ─────────────────────────────────────────────
+// Catches use-after-free / memory-stomp on Chunk fields at point of use.
+// We don't abort: we log once per chunk pointer (to avoid flooding stderr on
+// sustained corruption) and let the caller decide how to recover.
+static int g_chunkCorruptionPrints = 0;
+static constexpr int CHUNK_CORRUPTION_PRINT_CAP = 32;
+
+static bool chunkLooksCorrupt(const Chunk* c) {
+    if (!c) return true;
+    if (c->level < 0 || c->level > MAX_LEVEL) return true;
+    // Face is an enum with 6 valid values (0..5); reject anything else.
+    const int f = static_cast<int>(c->face);
+    if (f < 0 || f > 5) return true;
+    // Parametric bounds are always in [-1, 1] on the cube face.
+    if (!(c->u0 >= -1.0001f && c->u1 <=  1.0001f && c->u0 < c->u1 &&
+          c->v0 >= -1.0001f && c->v1 <=  1.0001f && c->v0 < c->v1)) return true;
+    return false;
+}
+
+// Log a corruption hit.  Safe to call from any code path; rate-limited.
+static void reportChunkCorruption(const char* where, const Chunk* c) {
+    if (g_chunkCorruptionPrints >= CHUNK_CORRUPTION_PRINT_CAP) return;
+    g_chunkCorruptionPrints++;
+    if (!c) {
+        std::fprintf(stderr, "[chunk-corrupt] %s: null chunk pointer\n", where);
+        return;
+    }
+    std::fprintf(stderr,
+        "[chunk-corrupt] %s: chunk=%p level=%d face=%d u=[%g,%g] v=[%g,%g] "
+        "isLeaf=%d pendingSplit=%d visFrame=%u (current=%u)\n",
+        where, static_cast<const void*>(c), c->level, static_cast<int>(c->face),
+        c->u0, c->u1, c->v0, c->v1,
+        (int)c->isLeaf, (int)c->pendingSplit,
+        c->visibilityFrame, g_chunkFrameId);
+    if (g_chunkCorruptionPrints == CHUNK_CORRUPTION_PRINT_CAP) {
+        std::fprintf(stderr,
+            "[chunk-corrupt] print cap reached; suppressing further reports\n");
+    }
+}
+
+bool isChunkCorrupt(const Chunk* c, const char* where) {
+    if (chunkLooksCorrupt(c)) { reportChunkCorruption(where, c); return true; }
+    return false;
+}
 
 // Planet roots
 std::vector<Chunk*> roots;
@@ -377,6 +429,24 @@ void freeChunkSubtree(Chunk* c) {
     if (!c->isLeaf)
         for (int i = 0; i < 4; i++) { freeChunkSubtree(c->children[i]); c->children[i] = nullptr; }
     releaseMeshBuffers(c);
+
+    // Poison before delete: if anything holds a dangling pointer to this chunk
+    // and reads it before the allocator reuses the memory, isChunkCorrupt()
+    // will detect the sentinel values (level=-1, face=-1, bounds cleared)
+    // and abort the read cleanly instead of feeding garbage to drawChunk /
+    // maxLOD.  We also clear isLeaf/children/mesh-slot to keep any stray
+    // traversal from recursing into freed children.
+    c->level           = -1;
+    c->face            = static_cast<Face>(-1);
+    c->u0 = c->u1      = 0.0f;
+    c->v0 = c->v1      = 0.0f;
+    c->isLeaf          = true;
+    c->pendingSplit    = false;
+    for (int i = 0; i < 4; i++) c->children[i] = nullptr;
+    c->mesh.slot.valid = false;
+    c->aabbCached      = false;
+    c->visibilityFrame = 0;
+
     delete c;
 }
 
@@ -423,6 +493,12 @@ static void sortChildrenByDistance(Chunk* children[4], int order[4], const Frame
 
 // ── Recursive LOD update ─────────────────────────────────────────────────────
 void update(Chunk* c, const FrameContext& ctx) {
+    // Bail out on corrupted chunks at the entry of the hot recursion rather
+    // than letting chunkAABB / isChunkVisible read garbage and cascade.  A
+    // hit here means the tree is reachable from roots but contains a
+    // use-after-free or memory-stomp; report once and prune the subtree.
+    if (isChunkCorrupt(c, "update")) return;
+
     // AABB is immutable for a given Chunk — compute it exactly once per chunk
     // lifetime.  This is the hot cost at high altitude where most of the tree
     // is visible and update() is called on thousands of nodes per frame.
@@ -431,9 +507,10 @@ void update(Chunk* c, const FrameContext& ctx) {
         c->aabbCached  = true;
     }
     // Visibility does depend on the frame's camera/frustum, so it is
-    // recomputed each time update() visits this chunk.
+    // recomputed each time update() visits this chunk.  Stamp the current
+    // frame id so drawChunk() knows this decision is fresh.
     c->cachedVisible    = isChunkVisible(c, c->cachedAABB, ctx);
-    c->visibilityCached = true;
+    c->visibilityFrame  = g_chunkFrameId;
     const bool visible  = c->cachedVisible;
 
     // Compute the screen-space fraction once per node and derive both split
@@ -483,6 +560,12 @@ void initPlanet() {
 
 // Adaptive LOD update: caps background splits based on queue depth
 void updatePlanet(const FrameContext& ctx) {
+    // Bump the chunk-frame id before any update() call so every visibility
+    // decision written this frame carries the new id.  Skip 0 on wrap-around
+    // so the "never computed" sentinel (visibilityFrame=0) stays unambiguous.
+    g_chunkFrameId++;
+    if (g_chunkFrameId == 0) g_chunkFrameId = 1;
+
     {
         int q = workerRequestQueueSize();
         g_splitsCapThisFrame = std::max(4, MAX_SPLITS_PER_FRAME - q / 8);
