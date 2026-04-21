@@ -49,11 +49,33 @@ struct Aerial {
     vec3 transmittance;
 };
 
+// ── Aerial-perspective sample-count tuning ───────────────────────────────────
+// The sky pass always integrates all the way to the atmosphere top (~100 km
+// along the ray), so its full sample budget is justified.  Aerial perspective
+// in contrast integrates camera→fragment, a length that collapses to metres
+// for nearby terrain — at those distances the density is effectively
+// constant and the full 16-sample loop is pure overdraw.
+//
+// AP_METERS_PER_SAMPLE     : target path spacing per primary sample.
+// AP_MIN_SAMPLES           : floor to keep the integral non-degenerate.
+// AP_SKIP_DIST             : below this path length, AP is imperceptible and
+//                            the whole integral is skipped (identity return).
+// Actual sample count per fragment is
+//     N_ap = clamp(ceil(path / AP_METERS_PER_SAMPLE), AP_MIN_SAMPLES, N).
+const float AP_METERS_PER_SAMPLE = 5000.0;
+const int   AP_MIN_SAMPLES       = 2;
+const float AP_SKIP_DIST         = 100.0;
+
 // Sampling strategy mirrors the sky pass — see shaders/sky_frag.glsl for
 // rationale.  The only intentional difference is the *absence* of an early-
 // exit: aerial perspective needs the full primary-ray optical depth to
 // compute the correct `transmit` applied to the terrain surface.
 Aerial aerialPerspective(vec3 ro, vec3 rd, float tMax, vec3 L, float jitter) {
+    // Very short paths: AP is below the visible threshold, short-circuit.
+    if (tMax < AP_SKIP_DIST) {
+        return Aerial(vec3(0.0), vec3(1.0));
+    }
+
     float Rp = planetParams.x;
     float Ra = planetParams.y;
     float Hr = planetParams.z;
@@ -76,6 +98,11 @@ Aerial aerialPerspective(vec3 ro, vec3 rd, float tMax, vec3 L, float jitter) {
     }
 
     float totalLen = tEnd - tStart;
+    // Distance-scaled primary sample count.  Full budget only for fragments
+    // that are at least N·AP_METERS_PER_SAMPLE away; clamped to a small
+    // minimum so short paths still evaluate a non-degenerate integral.
+    N = clamp(int(ceil(totalLen * (1.0 / AP_METERS_PER_SAMPLE))),
+              AP_MIN_SAMPLES, N);
     float invN     = 1.0 / float(N);
 
     vec3 sumR = vec3(0.0);
