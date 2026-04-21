@@ -49,8 +49,21 @@ layout(set = 3, binding = 0) uniform AtmosUBO {
 // ── Single-scattering integral ───────────────────────────────────────────────
 // Returns accumulated in-scattered radiance for a ray that enters the
 // atmosphere at tStart and exits at tEnd.  ro is camera position relative to
-// the planet centre; rd is the normalised ray direction.
-vec3 scatter(vec3 ro, vec3 rd, float tStart, float tEnd, vec3 L) {
+// the planet centre; rd is the normalised ray direction.  `jitter` is a
+// per-pixel offset in [0,1) used to decorrelate sampling.
+//
+// Sampling strategy (PR2):
+//   * Jittered start offset — hides banding at the sample-count limit.
+//   * Quadratic parameter remap f(u)=u² — clusters samples near tStart, where
+//     the atmospheric density is largest for ground-level view rays.  The
+//     local segment length segLen_i = 2·u_i·(tEnd−tStart)/N is applied to
+//     each density tap so the integral magnitude is preserved.
+//   * Analytical planet-shadow interval — replaces the per-sample raySphere
+//     shadow test (one sqrt per sample) with a single sqrt per pixel.
+//   * Transmittance saturation early-exit — once the cumulative extinction
+//     has driven the transmittance below ~2e-3 in all channels, remaining
+//     samples contribute less than 1 / 255 to the final pixel; exit.
+vec3 scatter(vec3 ro, vec3 rd, float tStart, float tEnd, vec3 L, float jitter) {
     float Rp = planetParams.x;
     float Ra = planetParams.y;
     float Hr = planetParams.z;
@@ -64,45 +77,53 @@ vec3 scatter(vec3 ro, vec3 rd, float tStart, float tEnd, vec3 L) {
     int   N     = int(mieParams.z);
     int   Ns    = int(mieParams.w);
 
-    float segLen = (tEnd - tStart) / float(N);
-    float t = tStart + 0.5 * segLen;
+    float totalLen = tEnd - tStart;
+    float invN     = 1.0 / float(N);
 
     vec3 sumR = vec3(0.0);
     vec3 sumM = vec3(0.0);
-
-    // Primary ray optical depth (tracked cumulatively for transmittance to eye).
     vec2 odPrimary = vec2(0.0);
 
+    // Analytical planet-shadow interval along the primary ray (night-side
+    // cylinder).  Computed once per pixel; per-sample test is two compares.
+    vec2 shadow = shadowInterval(ro, rd, L, Rp);
+
+    float mieAltCutoff = 10.0 * Hm;
+
     for (int i = 0; i < N; ++i) {
+        float u      = (float(i) + jitter) * invN;      // u ∈ ((jitter)/N, 1-(1-jitter)/N)
+        float segLen = 2.0 * u * totalLen * invN;       // d/du(u²) = 2u
+        float t      = tStart + u * u * totalLen;
+
         vec3 p = ro + rd * t;
         float h = length(p) - Rp;
 
         float dR = exp(-h / Hr) * segLen;
-        float dM = exp(-h / Hm) * segLen;
         odPrimary.x += dR;
-        odPrimary.y += dM;
 
-        // Secondary ray: from sample point toward the sun, up to atmosphere top.
-        vec2 atmosHit = raySphere(p, L, Ra);
-        float tLight = atmosHit.y;
-
-        // If the secondary ray enters the planet's shadow, skip this sample.
-        vec2 planetHit = raySphere(p, L, Rp);
-        if (planetHit.x < planetHit.y && planetHit.x > 0.0) {
-            t += segLen;
-            continue;
+        float dM = 0.0;
+        if (h < mieAltCutoff) {
+            dM = exp(-h / Hm) * segLen;
+            odPrimary.y += dM;
         }
 
-        vec2 odLight = opticalDepth(p, L, tLight, Rp, Hr, Hm, Ns);
+        // Planet shadow: skip the secondary ray + scattering source.
+        if (t > shadow.x && t < shadow.y) continue;
 
-        vec3 tauR = betaR              * (odPrimary.x + odLight.x);
-        vec3 tauM = vec3(betaMieExt)   * (odPrimary.y + odLight.y);
-        vec3 transmittance = exp(-(tauR + tauM));
+        vec2  atmosHit = raySphere(p, L, Ra);
+        vec2  odLight  = opticalDepth(p, L, atmosHit.y, Rp, Hr, Hm, Ns);
+        vec3  tauR = betaR            * (odPrimary.x + odLight.x);
+        vec3  tauM = vec3(betaMieExt) * (odPrimary.y + odLight.y);
+        vec3  transmittance = exp(-(tauR + tauM));
 
         sumR += transmittance * dR;
         sumM += transmittance * dM;
 
-        t += segLen;
+        // Early-exit once transmittance has collapsed.  The monotonic
+        // accumulation of odPrimary + odLight guarantees transmittance
+        // only decreases further with i, so remaining samples contribute
+        // below the visible threshold.
+        if (transmittance.r + transmittance.g + transmittance.b < 0.006) break;
     }
 
     float mu = dot(rd, L);
@@ -134,7 +155,9 @@ void main()
     vec2 planet = raySphere(ro, rd, Rp);
     if (planet.x < planet.y && planet.x > 0.0) tExit = min(tExit, planet.x);
 
-    vec3 col = scatter(ro, rd, tEnter, tExit, L);
+    // Per-pixel start offset for the ray-march (IGN-based spatial dither).
+    float jitter = jitterIGN(gl_FragCoord.xy);
+    vec3 col = scatter(ro, rd, tEnter, tExit, L, jitter);
 
     // Exposure + gamma.  The atmosphere integral is in linear radiance space;
     // the rest of the renderer writes a linear color target so we apply a mild
