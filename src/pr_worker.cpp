@@ -49,7 +49,11 @@ static void meshWorkerFunc() {
         float vm = (req.v0 + req.v1) * 0.5f;
 
         SplitResult result;
-        result.parent = req.parent;
+        result.parent   = req.parent;
+        result.reqU0    = req.u0;   result.reqV0    = req.v0;
+        result.reqU1    = req.u1;   result.reqV1    = req.v1;
+        result.reqLevel = req.level;
+        result.reqFace  = req.face;
         result.children[0] = new Chunk{req.u0, req.v0, um,     vm,     req.level+1, req.face};
         result.children[1] = new Chunk{um,     req.v0, req.u1, vm,     req.level+1, req.face};
         result.children[2] = new Chunk{req.u0, vm,     um,     req.v1, req.level+1, req.face};
@@ -101,16 +105,46 @@ void pollSplitResults() {
     }
     if (results.empty()) return;
 
+    static int s_abaDiagnosticPrints = 0;
+    constexpr int ABA_PRINT_CAP = 32;
+
     std::vector<SplitResult> valid;
     for (auto& result : results) {
         auto it = g_validSplitParents.find(result.parent);
         if (it == g_validSplitParents.end()) {
             for (int i = 0; i < 4; i++) delete result.children[i];
-        } else {
-            assert(result.parent->isLeaf);
-            g_validSplitParents.erase(it);
-            valid.push_back(result);
+            continue;
         }
+        // Validity-set membership is not sufficient: the parent's address
+        // may have been freed and reused for a different chunk that was
+        // also inserted into the set (ABA).  Compare the parent's current
+        // geometry against the request-time snapshot; a mismatch means
+        // this result belongs to an older allocation and must be dropped.
+        Chunk* p = result.parent;
+        const bool aba =
+            p->u0 != result.reqU0 || p->v0 != result.reqV0 ||
+            p->u1 != result.reqU1 || p->v1 != result.reqV1 ||
+            p->level != result.reqLevel || p->face != result.reqFace;
+        if (aba) {
+            if (s_abaDiagnosticPrints < ABA_PRINT_CAP) {
+                std::fprintf(stderr,
+                    "[split-aba] parent=%p reused: req=(face=%d L=%d uv=[%g,%g]-[%g,%g]) "
+                    "now=(face=%d L=%d uv=[%g,%g]-[%g,%g])\n",
+                    static_cast<void*>(p),
+                    static_cast<int>(result.reqFace), result.reqLevel,
+                    result.reqU0, result.reqV0, result.reqU1, result.reqV1,
+                    static_cast<int>(p->face), p->level,
+                    p->u0, p->v0, p->u1, p->v1);
+                s_abaDiagnosticPrints++;
+                if (s_abaDiagnosticPrints == ABA_PRINT_CAP)
+                    std::fprintf(stderr, "[split-aba] print cap reached; suppressing further reports\n");
+            }
+            for (int i = 0; i < 4; i++) delete result.children[i];
+            continue;
+        }
+        assert(p->isLeaf);
+        g_validSplitParents.erase(it);
+        valid.push_back(result);
     }
     if (valid.empty()) return;
 

@@ -113,11 +113,20 @@ void buildCameraRelativeMVP(float* m, float aspect,
 
 // ── Chunk draw ────────────────────────────────────────────────────────────────
 void drawChunk(SDL_GPURenderPass* pass, SDL_GPUCommandBuffer* cmd, float aspect, Chunk* c, const FrameContext& ctx) {
-    // Visibility cache is populated by update() earlier in the frame.  Fall
-    // back to computing on the spot only if the cache is not yet valid
-    // (first frame after construction, before update() has touched this chunk).
+    // Hard bounds-check at the point of use.  A corrupted c here means the
+    // tree reachable from roots contains a use-after-free (or a chunk that
+    // was stomped by an unrelated write).  We log once, treat as culled, and
+    // bail out rather than reading garbage into maxLOD / slot.valid.
+    if (isChunkCorrupt(c, "drawChunk")) { g_frameStats.cullCount++; return; }
+
+    // Per-frame visibility cache is populated by update() earlier in the
+    // frame.  Trust the cached decision only when its frame id matches the
+    // current one — a mismatch means either (a) update() didn't visit this
+    // chunk this frame (invisible subtrees are preserved without recursion),
+    // or (b) the chunk was freshly constructed / poisoned.  In either case
+    // we recompute on demand rather than reading a stale value.
     bool visible;
-    if (c->visibilityCached) {
+    if (c->visibilityFrame == chunkFrameId()) {
         visible = c->cachedVisible;
     } else {
         if (!c->aabbCached) { c->cachedAABB = chunkAABB(c); c->aabbCached = true; }

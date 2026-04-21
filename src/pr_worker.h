@@ -35,10 +35,20 @@ struct SplitRequest {
     Face  face;
 };
 
-// Completed split: parent pointer + 4 new child chunks with CPU-side meshes
+// Completed split: parent pointer + 4 new child chunks with CPU-side meshes.
+// The request-time parent snapshot (u/v/level/face) is carried through so
+// pollSplitResults can detect an ABA on `parent`: if the original chunk was
+// freed and its address reused for a new chunk (also inserted into
+// g_validSplitParents) before this result arrives, the parent pointer will
+// look valid but the geometry no longer matches what the worker generated
+// children for.  Attaching the mismatched children would place coarse meshes
+// at the wrong spot on the planet.
 struct SplitResult {
     Chunk* parent;
     Chunk* children[4];
+    float  reqU0, reqV0, reqU1, reqV1;
+    int    reqLevel;
+    Face   reqFace;
 };
 
 // Validity set: tracks parents with pending splits.

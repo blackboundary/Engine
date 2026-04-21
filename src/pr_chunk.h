@@ -52,11 +52,18 @@ struct Chunk {
 
     // Per-frame visibility cache — populated by update() and consumed by
     // drawChunk().  Avoids recomputing the 26-axis SAT twice per frame.
-    // visibilityCached is false until update() first touches this chunk;
-    // drawChunk() falls back to computing on demand for chunks whose update()
-    // didn't run (e.g. invisible subtrees are skipped by the recursion).
-    bool cachedVisible    = false;
-    bool visibilityCached = false;
+    //
+    // visibilityFrame stores the chunk-frame id at which cachedVisible was
+    // last computed.  drawChunk() trusts the cache only when visibilityFrame
+    // matches the current frame id; otherwise it falls back to computing on
+    // demand.  This is important because update() does not visit every chunk
+    // every frame (invisible subtrees are preserved without recursion), so a
+    // plain "once-valid-forever" bool would let drawChunk read an arbitrarily
+    // old visibility decision.  0 is reserved as "never computed" (the frame
+    // counter is pre-incremented at the start of each updatePlanet, so a
+    // freshly-constructed chunk with visibilityFrame=0 never matches).
+    bool     cachedVisible   = false;
+    uint32_t visibilityFrame = 0;
 
     Chunk() = default;
     Chunk(float inU0, float inV0, float inU1, float inV1, int inLevel, Face inFace)
@@ -101,3 +108,20 @@ void freeChunkSubtree(Chunk* c);       // recursive free (cancels pending, delet
 // Planet lifecycle
 void initPlanet();                     // create 6 root face chunks
 void updatePlanet(const FrameContext& ctx);  // adaptive LOD update across all roots
+
+// ── Per-frame visibility-cache identity ──────────────────────────────────────
+// The chunk-frame id is bumped once per updatePlanet() call.  drawChunk()
+// compares a chunk's stored visibilityFrame against this value to decide
+// whether the cached visibility decision is fresh.  Any chunk whose
+// visibilityFrame doesn't match is recomputed on demand.
+uint32_t chunkFrameId();
+
+// ── Chunk corruption guard ───────────────────────────────────────────────────
+// Validates basic invariants on a Chunk* at the point of use: non-null,
+// level in [0, MAX_LEVEL], face in [0, 5], and parametric bounds in [-1, 1].
+// A true return value indicates the chunk is either use-after-free, has
+// been stomped by an out-of-bounds write, or has never been initialised.
+// The function logs the first CHUNK_CORRUPTION_PRINT_CAP hits to stderr
+// (rate-limited to avoid flooding) and returns true so the caller can
+// bail out cleanly (e.g. treat as culled).
+bool isChunkCorrupt(const Chunk* c, const char* where);
