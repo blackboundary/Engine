@@ -76,5 +76,5 @@ int workerRequestQueueSize();
 // ── Functions ────────────────────────────────────────────────────────────────
 void startMeshWorker();     // launch NUM_MESH_WORKERS threads
 void stopMeshWorker();      // signal stop + join all threads
-void requestSplit(Chunk* c, float priority);// enqueue a background split for chunk c
+void requestSplit(Chunk* c, float priority, bool urgent);// enqueue a background split for chunk c
 void pollSplitResults();    // called after render — batch upload completed meshes
