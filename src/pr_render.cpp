@@ -387,6 +387,9 @@ void pushAtmosphereUBO(SDL_GPUCommandBuffer* cmd, const FrameContext& ctx) {
     a.rayleighBeta[0] = RAYLEIGH_BETA_R;
     a.rayleighBeta[1] = RAYLEIGH_BETA_G;
     a.rayleighBeta[2] = RAYLEIGH_BETA_B;
+    // Mie *scattering* β₀.  The corresponding extinction coefficient used for
+    // transmittance is β_scat · 1.1 (the ~10% absorption tuning from
+    // Bruneton / Nishita); the shaders compute that product once per pixel.
     a.rayleighBeta[3] = MIE_BETA;
     a.mieParams[0]    = MIE_G;
     a.mieParams[1]    = 1.0f;  // exposure
