@@ -27,12 +27,16 @@ struct Chunk;
 
 // ── Request / Result types ───────────────────────────────────────────────────
 
-// Data needed to generate 4 child meshes (copied from parent chunk)
+// Data needed to generate 4 child meshes (copied from parent chunk).
+// `priority` is the chunk's screen fraction at enqueue time; the worker
+// queue is a max-heap on this value, so visually-important pop-ins are
+// serviced ahead of stale fine-level work from earlier frames.
 struct SplitRequest {
     Chunk* parent;
-    float u0, v0, u1, v1;
-    int   level;
-    Face  face;
+    float  u0, v0, u1, v1;
+    int    level;
+    Face   face;
+    float  priority;
 };
 
 // Completed split: parent pointer + 4 new child chunks with CPU-side meshes.
@@ -72,5 +76,5 @@ int workerRequestQueueSize();
 // ── Functions ────────────────────────────────────────────────────────────────
 void startMeshWorker();     // launch NUM_MESH_WORKERS threads
 void stopMeshWorker();      // signal stop + join all threads
-void requestSplit(Chunk* c);// enqueue a background split for chunk c
+void requestSplit(Chunk* c, float priority);// enqueue a background split for chunk c
 void pollSplitResults();    // called after render — batch upload completed meshes

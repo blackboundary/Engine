@@ -19,9 +19,19 @@
 #include <SDL3/SDL.h>
 #include <cassert>
 #include <cstdio>
+#include <queue>
+
+// Max-heap on SplitRequest::priority — pop the visually most-important
+// request first.  Ties break to FIFO in practice (heap stability doesn't
+// matter for rendering behaviour).
+struct SplitRequestCmp {
+    bool operator()(const SplitRequest& a, const SplitRequest& b) const {
+        return a.priority < b.priority;
+    }
+};
 
 static std::mutex g_requestMutex;
-static std::deque<SplitRequest> g_requestQueue;
+static std::priority_queue<SplitRequest, std::vector<SplitRequest>, SplitRequestCmp> g_requestQueue;
 static std::mutex g_resultMutex;
 static std::deque<SplitResult> g_resultQueue;
 static std::atomic<bool> g_workerRunning{false};
@@ -38,8 +48,8 @@ static void meshWorkerFunc() {
         {
             std::lock_guard<std::mutex> lock(g_requestMutex);
             if (!g_requestQueue.empty()) {
-                req = g_requestQueue.front();
-                g_requestQueue.pop_front();
+                req = g_requestQueue.top();
+                g_requestQueue.pop();
                 hasWork = true;
             }
         }
@@ -82,15 +92,16 @@ void stopMeshWorker() {
     g_workerThreads.clear();
 }
 
-// Enqueue a background split for chunk c.
+// Enqueue a background split for chunk c.  `priority` is typically the
+// chunk's current screen fraction; higher values are popped first.
 // Asserts: c must not already be pending, and must be a leaf.
-void requestSplit(Chunk* c) {
+void requestSplit(Chunk* c, float priority) {
     assert(g_validSplitParents.find(c) == g_validSplitParents.end());
     assert(c->isLeaf);
     c->pendingSplit = true;
     g_validSplitParents.insert(c);
     std::lock_guard<std::mutex> lock(g_requestMutex);
-    g_requestQueue.push_back({c, c->u0, c->v0, c->u1, c->v1, c->level, c->face});
+    g_requestQueue.push({c, c->u0, c->v0, c->u1, c->v1, c->level, c->face, priority});
 }
 
 // Drain result queue, validate parents, batch-upload meshes in one copy pass.
