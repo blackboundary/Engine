@@ -16,6 +16,9 @@
 //                      parameters.  Shared with the terrain fragment shader
 //                      so aerial perspective uses identical coefficients.
 //
+// Helpers (raySphere, phase functions, opticalDepth) live in
+// shaders/atmos_common.glsl so the sky and terrain-AP integrands cannot drift.
+//
 // The sky pipeline depth-tests GREATER_OR_EQUAL with z=0, so this shader is
 // only evaluated where no terrain was drawn.  That means the ray is guaranteed
 // not to intersect the planet between the camera and the atmosphere top —
@@ -23,61 +26,24 @@
 // ============================================================================
 
 #version 450
+#extension GL_GOOGLE_include_directive : require
 
 layout(location = 0) in vec3 vRayDir;
 layout(location = 0) out vec4 outColor;
 
 layout(set = 3, binding = 0) uniform AtmosUBO {
     vec4 camPlanet;     // xyz = camera pos relative to planet centre, w = unused
-    vec4 sunDir;        // xyz = sun direction (normalised), w = sun intensity
+    vec4 sunDir;        // xyz = sun direction (unit, already normalised CPU-side),
+                        // w   = sun intensity
     vec4 planetParams;  // x = planetRadius, y = atmosTopRadius,
                         // z = rayleighScaleH, w = mieScaleH
-    vec4 rayleighBeta;  // xyz = Rayleigh β₀ per metre, w = mie β₀ per metre
+    vec4 rayleighBeta;  // xyz = Rayleigh β₀ per metre,
+                        // w   = Mie extinction β₀ per metre (β_mie · 1.1)
     vec4 mieParams;     // x = mie g, y = exposure, z = viewSamples,
                         // w = lightSamples
 };
 
-// ── Sphere intersection ──────────────────────────────────────────────────────
-// Returns vec2(tNear, tFar).  tNear < 0 if origin is inside the sphere.
-// Returns vec2(1e30, -1e30) when the ray misses.
-vec2 raySphere(vec3 ro, vec3 rd, float radius) {
-    float b = dot(ro, rd);
-    float c = dot(ro, ro) - radius * radius;
-    float h = b * b - c;
-    if (h < 0.0) return vec2(1e30, -1e30);
-    h = sqrt(h);
-    return vec2(-b - h, -b + h);
-}
-
-// ── Phase functions ──────────────────────────────────────────────────────────
-float phaseRayleigh(float mu) {
-    // (3 / 16π) · (1 + μ²)
-    return 0.05968310365946075 * (1.0 + mu * mu);
-}
-
-float phaseMie(float mu, float g) {
-    // Henyey-Greenstein
-    float g2 = g * g;
-    float num = (1.0 - g2) * (1.0 + mu * mu);
-    float den = (2.0 + g2) * pow(abs(1.0 + g2 - 2.0 * g * mu), 1.5);
-    return 0.11936620731892 * num / den;   // (3 / 8π) · …
-}
-
-// ── Optical depth along a ray (density integrated over path length) ──────────
-// Used by both the primary and secondary (sun) integrals.
-vec2 opticalDepth(vec3 ro, vec3 rd, float tMax, float Rp, float Hr, float Hm, int steps) {
-    float step = tMax / float(steps);
-    vec2 od = vec2(0.0);
-    float t = 0.5 * step;
-    for (int i = 0; i < steps; ++i) {
-        vec3 p = ro + rd * t;
-        float h = length(p) - Rp;
-        od.x += exp(-h / Hr) * step;
-        od.y += exp(-h / Hm) * step;
-        t += step;
-    }
-    return od;
-}
+#include "atmos_common.glsl"
 
 // ── Single-scattering integral ───────────────────────────────────────────────
 // Returns accumulated in-scattered radiance for a ray that enters the
@@ -88,8 +54,8 @@ vec3 scatter(vec3 ro, vec3 rd, float tStart, float tEnd, vec3 L) {
     float Ra = planetParams.y;
     float Hr = planetParams.z;
     float Hm = planetParams.w;
-    vec3  betaR = rayleighBeta.xyz;
-    float betaM = rayleighBeta.w;
+    vec3  betaR        = rayleighBeta.xyz;
+    float betaMieExt   = rayleighBeta.w;
     float g     = mieParams.x;
     int   N     = int(mieParams.z);
     int   Ns    = int(mieParams.w);
@@ -125,10 +91,8 @@ vec3 scatter(vec3 ro, vec3 rd, float tStart, float tEnd, vec3 L) {
 
         vec2 odLight = opticalDepth(p, L, tLight, Rp, Hr, Hm, Ns);
 
-        vec3 tauR = betaR * (odPrimary.x + odLight.x);
-        // 1.1× factor on Mie absorption is the conventional tuning from
-        // Bruneton/Nishita.
-        vec3 tauM = vec3(betaM * 1.1) * (odPrimary.y + odLight.y);
+        vec3 tauR = betaR              * (odPrimary.x + odLight.x);
+        vec3 tauM = vec3(betaMieExt)   * (odPrimary.y + odLight.y);
         vec3 transmittance = exp(-(tauR + tauM));
 
         sumR += transmittance * dR;
@@ -140,14 +104,15 @@ vec3 scatter(vec3 ro, vec3 rd, float tStart, float tEnd, vec3 L) {
     float mu = dot(rd, L);
     float pR = phaseRayleigh(mu);
     float pM = phaseMie(mu, g);
-    return sunDir.w * (sumR * betaR * pR + sumM * betaM * pM);
+    return sunDir.w * (sumR * betaR * pR + sumM * betaMieExt * pM);
 }
 
 void main()
 {
     vec3 ro = camPlanet.xyz;
     vec3 rd = normalize(vRayDir);
-    vec3 L  = normalize(sunDir.xyz);
+    // sunDir is kept unit-length CPU-side (see pushAtmosphereUBO in pr_render.cpp).
+    vec3 L  = sunDir.xyz;
 
     float Rp = planetParams.x;
     float Ra = planetParams.y;

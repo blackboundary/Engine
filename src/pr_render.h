@@ -55,9 +55,11 @@ struct SkyVertUBO {
 // Rayleigh/Mie parameters — essential for seamless horizons.
 struct AtmosUBO {
     float camPlanet[4];    // xyz = camera pos relative to planet centre, w = 0
-    float sunDir[4];       // xyz = sun direction (unit),  w = sun intensity
+    float sunDir[4];       // xyz = sun direction (unit, normalised CPU-side),
+                           // w   = sun intensity
     float planetParams[4]; // x = planetR, y = atmosTopR, z = rayleighH, w = mieH
-    float rayleighBeta[4]; // xyz = Rayleigh β₀ per metre, w = Mie β₀ per metre
+    float rayleighBeta[4]; // xyz = Rayleigh β₀ per metre,
+                           // w   = Mie extinction β₀ per metre (β_mie · 1.1)
     float mieParams[4];    // x = mie g, y = exposure, z = viewSamples, w = lightSamples
 };
 

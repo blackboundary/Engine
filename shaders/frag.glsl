@@ -8,7 +8,8 @@
 //
 // The second half applies aerial perspective by ray-marching from the camera
 // to the terrain fragment through the atmospheric shell.  The integration is
-// identical to the sky shader, so colours match seamlessly at the horizon:
+// identical to the sky shader (they both #include atmos_common.glsl), so
+// colours match seamlessly at the horizon:
 //
 //     inScatter   — accumulated in-scattered sunlight along camera→fragment
 //     transmittance — exp(-τ) between camera and fragment
@@ -16,6 +17,7 @@
 // ============================================================================
 
 #version 450
+#extension GL_GOOGLE_include_directive : require
 
 layout(location = 0) in vec3 fragNormal;
 layout(location = 1) flat in vec3 fragSunDir;
@@ -31,42 +33,11 @@ layout(set = 3, binding = 0) uniform AtmosUBO {
     vec4 camPlanet;
     vec4 sunDir;
     vec4 planetParams;
-    vec4 rayleighBeta;
+    vec4 rayleighBeta;   // xyz = Rayleigh β₀ per metre, w = Mie extinction β₀ (β_mie · 1.1)
     vec4 mieParams;
 };
 
-// ── Atmosphere helpers (kept identical to sky_frag.glsl) ─────────────────────
-vec2 raySphere(vec3 ro, vec3 rd, float radius) {
-    float b = dot(ro, rd);
-    float c = dot(ro, ro) - radius * radius;
-    float h = b * b - c;
-    if (h < 0.0) return vec2(1e30, -1e30);
-    h = sqrt(h);
-    return vec2(-b - h, -b + h);
-}
-
-float phaseRayleigh(float mu) { return 0.05968310365946075 * (1.0 + mu * mu); }
-
-float phaseMie(float mu, float g) {
-    float g2 = g * g;
-    float num = (1.0 - g2) * (1.0 + mu * mu);
-    float den = (2.0 + g2) * pow(abs(1.0 + g2 - 2.0 * g * mu), 1.5);
-    return 0.11936620731892 * num / den;
-}
-
-vec2 opticalDepth(vec3 ro, vec3 rd, float tMax, float Rp, float Hr, float Hm, int steps) {
-    float step = tMax / float(steps);
-    vec2 od = vec2(0.0);
-    float t = 0.5 * step;
-    for (int i = 0; i < steps; ++i) {
-        vec3 p = ro + rd * t;
-        float h = length(p) - Rp;
-        od.x += exp(-h / Hr) * step;
-        od.y += exp(-h / Hm) * step;
-        t += step;
-    }
-    return od;
-}
+#include "atmos_common.glsl"
 
 // ── Aerial perspective ───────────────────────────────────────────────────────
 // Ray-march camera→fragment (length |fragViewRay|).  Unlike the sky pass, the
@@ -83,8 +54,8 @@ Aerial aerialPerspective(vec3 ro, vec3 rd, float tMax, vec3 L) {
     float Ra = planetParams.y;
     float Hr = planetParams.z;
     float Hm = planetParams.w;
-    vec3  betaR = rayleighBeta.xyz;
-    float betaM = rayleighBeta.w;
+    vec3  betaR        = rayleighBeta.xyz;
+    float betaMieExt   = rayleighBeta.w;
     float g     = mieParams.x;
     int   N     = int(mieParams.z);
     int   Ns    = int(mieParams.w);
@@ -119,8 +90,8 @@ Aerial aerialPerspective(vec3 ro, vec3 rd, float tMax, vec3 L) {
         if (!shadowed) {
             vec2 hitLight = raySphere(p, L, Ra);
             vec2 odLight  = opticalDepth(p, L, hitLight.y, Rp, Hr, Hm, Ns);
-            vec3 tauR = betaR * (odPrimary.x + odLight.x);
-            vec3 tauM = vec3(betaM * 1.1) * (odPrimary.y + odLight.y);
+            vec3 tauR = betaR            * (odPrimary.x + odLight.x);
+            vec3 tauM = vec3(betaMieExt) * (odPrimary.y + odLight.y);
             vec3 transmittance = exp(-(tauR + tauM));
             sumR += transmittance * dR;
             sumM += transmittance * dM;
@@ -131,9 +102,9 @@ Aerial aerialPerspective(vec3 ro, vec3 rd, float tMax, vec3 L) {
 
     float mu = dot(rd, L);
     vec3 inScatter = sunDir.w *
-        (sumR * betaR * phaseRayleigh(mu) + sumM * betaM * phaseMie(mu, g));
+        (sumR * betaR * phaseRayleigh(mu) + sumM * betaMieExt * phaseMie(mu, g));
 
-    vec3 tauToFrag = betaR * odPrimary.x + vec3(betaM * 1.1) * odPrimary.y;
+    vec3 tauToFrag = betaR * odPrimary.x + vec3(betaMieExt) * odPrimary.y;
     vec3 transmit  = exp(-tauToFrag);
 
     return Aerial(inScatter, transmit);
@@ -183,7 +154,8 @@ void main()
 
     // ── Aerial perspective ──────────────────────────────────────────────────
     vec3 ro = camPlanet.xyz;
-    vec3 L  = normalize(sunDir.xyz);
+    // sunDir is kept unit-length CPU-side (see pushAtmosphereUBO in pr_render.cpp).
+    vec3 L  = sunDir.xyz;
 
     float fragDist = length(fragViewRay);
     vec3  rd       = fragViewRay / fragDist;

@@ -41,13 +41,13 @@ shaders: $(SHADERDIR)/vert.spv $(SHADERDIR)/frag.spv \
 $(SHADERDIR)/vert.spv: $(SHADERDIR)/vert.glsl
 	$(GLSLC) -fshader-stage=vert $< -o $@
 
-$(SHADERDIR)/frag.spv: $(SHADERDIR)/frag.glsl
+$(SHADERDIR)/frag.spv: $(SHADERDIR)/frag.glsl $(SHADERDIR)/atmos_common.glsl
 	$(GLSLC) -fshader-stage=frag $< -o $@
 
 $(SHADERDIR)/sky_vert.spv: $(SHADERDIR)/sky_vert.glsl
 	$(GLSLC) -fshader-stage=vert $< -o $@
 
-$(SHADERDIR)/sky_frag.spv: $(SHADERDIR)/sky_frag.glsl
+$(SHADERDIR)/sky_frag.spv: $(SHADERDIR)/sky_frag.glsl $(SHADERDIR)/atmos_common.glsl
 	$(GLSLC) -fshader-stage=frag $< -o $@
 
 # Builds the app

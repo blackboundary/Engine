@@ -387,7 +387,10 @@ void pushAtmosphereUBO(SDL_GPUCommandBuffer* cmd, const FrameContext& ctx) {
     a.rayleighBeta[0] = RAYLEIGH_BETA_R;
     a.rayleighBeta[1] = RAYLEIGH_BETA_G;
     a.rayleighBeta[2] = RAYLEIGH_BETA_B;
-    a.rayleighBeta[3] = MIE_BETA;
+    // Host-fold the conventional Mie extinction factor (β_mie · 1.1, Bruneton /
+    // Nishita tuning) so the fragment shaders avoid redoing the multiply for
+    // every density tap.
+    a.rayleighBeta[3] = MIE_BETA * 1.1f;
     a.mieParams[0]    = MIE_G;
     a.mieParams[1]    = 1.0f;  // exposure
     a.mieParams[2]    = static_cast<float>(ATMOSPHERE_VIEW_SAMPLES);
