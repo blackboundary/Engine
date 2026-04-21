@@ -31,7 +31,14 @@ struct SplitRequestCmp {
 };
 
 static std::mutex g_requestMutex;
-static std::priority_queue<SplitRequest, std::vector<SplitRequest>, SplitRequestCmp> g_requestQueue;
+using SplitRequestHeap = std::priority_queue<SplitRequest, std::vector<SplitRequest>, SplitRequestCmp>;
+// Two priority queues: urgent is drained first.  Urgent carries requests
+// whose screen fraction is much larger than the split threshold — the
+// camera just exposed a chunk far past where it should have split.  The
+// regular queue carries everything else.  All mesh-gen still happens on
+// worker threads; this is purely a scheduling bias within the async pipeline.
+static SplitRequestHeap g_urgentQueue;
+static SplitRequestHeap g_requestQueue;
 static std::mutex g_resultMutex;
 static std::deque<SplitResult> g_resultQueue;
 static std::atomic<bool> g_workerRunning{false};
@@ -47,7 +54,11 @@ static void meshWorkerFunc() {
         bool hasWork = false;
         {
             std::lock_guard<std::mutex> lock(g_requestMutex);
-            if (!g_requestQueue.empty()) {
+            if (!g_urgentQueue.empty()) {
+                req = g_urgentQueue.top();
+                g_urgentQueue.pop();
+                hasWork = true;
+            } else if (!g_requestQueue.empty()) {
                 req = g_requestQueue.top();
                 g_requestQueue.pop();
                 hasWork = true;
@@ -93,15 +104,19 @@ void stopMeshWorker() {
 }
 
 // Enqueue a background split for chunk c.  `priority` is typically the
-// chunk's current screen fraction; higher values are popped first.
+// chunk's current screen fraction; higher values are popped first within
+// each queue.  `urgent=true` routes to the express-lane queue that workers
+// drain ahead of the regular queue.
 // Asserts: c must not already be pending, and must be a leaf.
-void requestSplit(Chunk* c, float priority) {
+void requestSplit(Chunk* c, float priority, bool urgent) {
     assert(g_validSplitParents.find(c) == g_validSplitParents.end());
     assert(c->isLeaf);
     c->pendingSplit = true;
     g_validSplitParents.insert(c);
+    SplitRequest req{c, c->u0, c->v0, c->u1, c->v1, c->level, c->face, priority};
     std::lock_guard<std::mutex> lock(g_requestMutex);
-    g_requestQueue.push({c, c->u0, c->v0, c->u1, c->v1, c->level, c->face, priority});
+    if (urgent) g_urgentQueue.push(req);
+    else        g_requestQueue.push(req);
 }
 
 // Drain result queue, validate parents, batch-upload meshes in one copy pass.
@@ -194,7 +209,10 @@ void pollSplitResults() {
 
 WorkerStats workerGetStats() {
     WorkerStats s;
-    { std::lock_guard<std::mutex> lock(g_requestMutex); s.pendingRequests = static_cast<int>(g_requestQueue.size()); }
+    {
+        std::lock_guard<std::mutex> lock(g_requestMutex);
+        s.pendingRequests = static_cast<int>(g_requestQueue.size() + g_urgentQueue.size());
+    }
     { std::lock_guard<std::mutex> lock(g_resultMutex);  s.readyResults    = static_cast<int>(g_resultQueue.size()); }
     s.uploadsThisFrame = g_uploadsThisFrame;
     return s;
@@ -202,5 +220,5 @@ WorkerStats workerGetStats() {
 
 int workerRequestQueueSize() {
     std::lock_guard<std::mutex> lock(g_requestMutex);
-    return static_cast<int>(g_requestQueue.size());
+    return static_cast<int>(g_requestQueue.size() + g_urgentQueue.size());
 }

@@ -33,13 +33,13 @@ inline constexpr int   MAX_SPLITS_PER_FRAME = 32;        // max background split
 inline constexpr int   NUM_MESH_WORKERS     = 8;         // background mesh gen threads
 
 // ── Fast-motion LOD latency controls ────────────────────────────────────────
-// When the camera moves or rotates such that a coarse chunk's screen fraction
-// jumps far past the split threshold, the async worker pipeline can take tens
-// of frames to resolve the pop-in.  For the worst offenders we bite the
-// one-frame stutter and split synchronously.  Capped per-frame to bound the
-// stutter.  Triggered when screen_fraction > MULT × split_threshold.
-inline constexpr int   MAX_SYNC_SPLITS_PER_FRAME = 4;
-inline constexpr float SYNC_SPLIT_THRESHOLD_MULT = 2.0f;
+// When the camera motion pushes a chunk's screen fraction far past its split
+// threshold, we want workers to service that chunk ahead of a deep backlog of
+// mid-priority regular requests.  The worker pool keeps two priority queues:
+// urgent (drained first) and regular.  A request is classified as urgent when
+// screen_fraction > URGENT_SPLIT_THRESHOLD_MULT × split_threshold.  All
+// mesh-gen still runs on worker threads — the main thread is never blocked.
+inline constexpr float URGENT_SPLIT_THRESHOLD_MULT = 2.0f;
 inline constexpr float SUN_ORBIT_SPEED      = 0.6f;
 inline constexpr float CAMERA_SPEED        = 100.0f;  
 

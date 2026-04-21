@@ -61,7 +61,6 @@ static const float HORIZON_EPS = 1e-4f;
 // ── Split budget (module-local) ──────────────────────────────────────────────
 static int g_splitsThisFrame     = 0;
 static int g_splitsCapThisFrame  = MAX_SPLITS_PER_FRAME;
-static int g_syncSplitsThisFrame = 0;
 
 // ── Chunk-frame counter (module-local) ───────────────────────────────────────
 // Incremented once per updatePlanet() call.  Used to detect stale per-frame
@@ -543,30 +542,15 @@ void update(Chunk* c, const FrameContext& ctx) {
     if (doSplit && visible) {
         if (c->isLeaf && !c->pendingSplit) {
             if (SDL_GetPerformanceCounter() >= ctx.splitDeadline) return;
-
-            // Synchronous fallback for extreme screen-fraction gap: when
-            // the camera has rotated or plunged such that a coarse chunk
-            // is suddenly many× the split threshold, the async pipeline
-            // can take tens of frames to resolve the pop-in.  Bite a
-            // one-frame stutter and split now for the worst offenders.
-            // Per-frame cap bounds the total stutter.
-            bool didSync = false;
-            if (frac > SYNC_SPLIT_THRESHOLD_MULT * splitThresh &&
-                g_syncSplitsThisFrame < MAX_SYNC_SPLITS_PER_FRAME) {
-                // If the mesh pool is exhausted (heavy split pressure — the
-                // exact condition sync-split fires under) split() rolls back
-                // to a leaf and returns false; fall through to the async
-                // path and try again next frame.
-                if (split(c)) {
-                    g_syncSplitsThisFrame++;
-                    didSync = true;
-                }
-            }
-            if (!didSync) {
-                if (g_splitsThisFrame >= g_splitsCapThisFrame) return;
-                requestSplit(c, frac);
-                g_splitsThisFrame++;
-            }
+            if (g_splitsThisFrame >= g_splitsCapThisFrame) return;
+            // Route catastrophic pop-ins (chunks whose screen fraction has
+            // shot far past the split threshold — e.g. the camera has just
+            // rotated or plunged) to the express-lane worker queue so they
+            // are serviced ahead of any deep backlog of mid-priority
+            // regular requests.  Mesh-gen remains on worker threads.
+            const bool urgent = (frac > URGENT_SPLIT_THRESHOLD_MULT * splitThresh);
+            requestSplit(c, frac, urgent);
+            g_splitsThisFrame++;
         }
         if (!c->isLeaf) {
             int order[4];
@@ -624,8 +608,7 @@ void updatePlanet(const FrameContext& ctx) {
     // frame by "only request on visible leaves that crossed threshold
     // this frame" (a finite set), and the worker queue drains on its
     // own at NUM_MESH_WORKERS-parallel throughput.  Use the flat cap.
-    g_splitsCapThisFrame  = MAX_SPLITS_PER_FRAME;
-    g_splitsThisFrame     = 0;
-    g_syncSplitsThisFrame = 0;
+    g_splitsCapThisFrame = MAX_SPLITS_PER_FRAME;
+    g_splitsThisFrame    = 0;
     for (auto r : roots) update(r, ctx);
 }
