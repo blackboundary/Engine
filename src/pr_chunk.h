@@ -100,7 +100,7 @@ bool shouldSplit(Chunk* c, const FrameContext& ctx);
 bool shouldMerge(Chunk* c, const FrameContext& ctx);
 
 // Tree operations
-void split(Chunk* c);                  // synchronous split + immediate upload
+bool split(Chunk* c);                  // synchronous split + immediate upload; returns false on upload failure (pool exhausted) — caller must treat c as still a leaf
 void merge(Chunk* c);                  // collapse children, release GPU buffers
 void update(Chunk* c, const FrameContext& ctx);  // recursive LOD update
 void freeChunkSubtree(Chunk* c);       // recursive free (cancels pending, deletes)

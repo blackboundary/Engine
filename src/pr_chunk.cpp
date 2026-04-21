@@ -59,8 +59,9 @@ static const float SAT_Z_FAR  = -1e7f;    // far clamp for SAT (infinite project
 static const float HORIZON_EPS = 1e-4f;
 
 // ── Split budget (module-local) ──────────────────────────────────────────────
-static int g_splitsThisFrame    = 0;
-static int g_splitsCapThisFrame = 16;
+static int g_splitsThisFrame     = 0;
+static int g_splitsCapThisFrame  = MAX_SPLITS_PER_FRAME;
+static int g_syncSplitsThisFrame = 0;
 
 // ── Chunk-frame counter (module-local) ───────────────────────────────────────
 // Incremented once per updatePlanet() call.  Used to detect stale per-frame
@@ -400,19 +401,37 @@ bool shouldMerge(Chunk* c, const FrameContext& ctx) {
 
 // ── Tree operations ─────────────────────────────────────────────────────────
 
-// Synchronous split: create 4 children, generate + upload meshes immediately
-void split(Chunk* c) {
+// Synchronous split: create 4 children, generate + upload meshes immediately.
+// Returns false if any uploadMesh failed (typically mesh-pool exhaustion under
+// heavy split pressure).  On failure, rolls back exactly like pollSplitResults:
+// frees any mesh slots that did get allocated, deletes all 4 child chunks,
+// and leaves c untouched (still a leaf) so the caller can retry on a later
+// frame.  Mirroring the async rollback is important because sync splits are
+// triggered precisely when the pool is most likely to be saturated — leaving
+// c->isLeaf=false with invalid child slots would produce terrain holes
+// (drawChunk would recurse into children whose !slot.valid early-returns).
+bool split(Chunk* c) {
     float um = (c->u0 + c->u1) * 0.5f;
     float vm = (c->v0 + c->v1) * 0.5f;
     c->children[0] = new Chunk{c->u0, c->v0, um, vm, c->level+1, c->face};
     c->children[1] = new Chunk{um, c->v0, c->u1, vm, c->level+1, c->face};
     c->children[2] = new Chunk{c->u0, vm, um, c->v1, c->level+1, c->face};
     c->children[3] = new Chunk{um, vm, c->u1, c->v1, c->level+1, c->face};
+    bool allOk = true;
     for (int i = 0; i < 4; i++) {
         c->children[i]->mesh = generateMesh(c->children[i]);
-        uploadMesh(c->children[i]->mesh);
+        if (!uploadMesh(c->children[i]->mesh)) allOk = false;
+    }
+    if (!allOk) {
+        for (int i = 0; i < 4; i++) {
+            freeMeshSlot(c->children[i]->mesh);
+            delete c->children[i];
+            c->children[i] = nullptr;
+        }
+        return false;
     }
     c->isLeaf = false;
+    return true;
 }
 
 static void releaseMeshBuffers(Chunk* c) {
@@ -524,9 +543,30 @@ void update(Chunk* c, const FrameContext& ctx) {
     if (doSplit && visible) {
         if (c->isLeaf && !c->pendingSplit) {
             if (SDL_GetPerformanceCounter() >= ctx.splitDeadline) return;
-            if (g_splitsThisFrame >= g_splitsCapThisFrame) return;
-            requestSplit(c);
-            g_splitsThisFrame++;
+
+            // Synchronous fallback for extreme screen-fraction gap: when
+            // the camera has rotated or plunged such that a coarse chunk
+            // is suddenly many× the split threshold, the async pipeline
+            // can take tens of frames to resolve the pop-in.  Bite a
+            // one-frame stutter and split now for the worst offenders.
+            // Per-frame cap bounds the total stutter.
+            bool didSync = false;
+            if (frac > SYNC_SPLIT_THRESHOLD_MULT * splitThresh &&
+                g_syncSplitsThisFrame < MAX_SYNC_SPLITS_PER_FRAME) {
+                // If the mesh pool is exhausted (heavy split pressure — the
+                // exact condition sync-split fires under) split() rolls back
+                // to a leaf and returns false; fall through to the async
+                // path and try again next frame.
+                if (split(c)) {
+                    g_syncSplitsThisFrame++;
+                    didSync = true;
+                }
+            }
+            if (!didSync) {
+                if (g_splitsThisFrame >= g_splitsCapThisFrame) return;
+                requestSplit(c, frac);
+                g_splitsThisFrame++;
+            }
         }
         if (!c->isLeaf) {
             int order[4];
@@ -534,7 +574,15 @@ void update(Chunk* c, const FrameContext& ctx) {
             for (int i = 0; i < 4; i++) update(c->children[order[i]], ctx);
         }
     } else if (c->isLeaf) {
-        if (c->pendingSplit && !visible) merge(c);
+        // Cancel an obsolete pending split the moment we notice the
+        // chunk no longer wants to split.  Leaving the request alive
+        // wastes a worker slot and a downstream upload slot on work
+        // whose result will be thrown away, and keeps the chunk in
+        // g_validSplitParents (enlarging the ABA surface).  merge() on
+        // a pending leaf is the cheap cancel path — it erases from
+        // g_validSplitParents and clears pendingSplit without touching
+        // children (there are none).
+        if (c->pendingSplit && (!visible || doMerge)) merge(c);
     } else if (doMerge) {
         merge(c);
     } else if (!visible) {
@@ -566,10 +614,18 @@ void updatePlanet(const FrameContext& ctx) {
     g_chunkFrameId++;
     if (g_chunkFrameId == 0) g_chunkFrameId = 1;
 
-    {
-        int q = workerRequestQueueSize();
-        g_splitsCapThisFrame = std::max(4, MAX_SPLITS_PER_FRAME - q / 8);
-    }
-    g_splitsThisFrame = 0;
+    // Flat per-frame split cap.  The previous formula scaled the cap
+    // down as the worker queue grew (cap = max(4, MAX - q/8)), on the
+    // theory that a deep queue meant the worker was the bottleneck and
+    // we should stop enqueueing.  In practice this created a feedback
+    // loop: during fast camera motion the queue spikes to a few hundred,
+    // cap collapses to the floor (4), and LOD visibly trails the camera
+    // for tens of frames.  The request queue is already bounded per
+    // frame by "only request on visible leaves that crossed threshold
+    // this frame" (a finite set), and the worker queue drains on its
+    // own at NUM_MESH_WORKERS-parallel throughput.  Use the flat cap.
+    g_splitsCapThisFrame  = MAX_SPLITS_PER_FRAME;
+    g_splitsThisFrame     = 0;
+    g_syncSplitsThisFrame = 0;
     for (auto r : roots) update(r, ctx);
 }

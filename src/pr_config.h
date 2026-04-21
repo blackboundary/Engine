@@ -29,8 +29,17 @@ inline constexpr float MIE_G                    = 0.76f;         // asymmetry
 inline constexpr float SUN_INTENSITY            = 22.0f;
 inline constexpr int   ATMOSPHERE_VIEW_SAMPLES  = 16;            // primary ray samples
 inline constexpr int   ATMOSPHERE_LIGHT_SAMPLES = 8;             // secondary (sun) samples
-inline constexpr int   MAX_SPLITS_PER_FRAME = 16;        // max background splits queued
+inline constexpr int   MAX_SPLITS_PER_FRAME = 32;        // max background splits queued
 inline constexpr int   NUM_MESH_WORKERS     = 8;         // background mesh gen threads
+
+// ── Fast-motion LOD latency controls ────────────────────────────────────────
+// When the camera moves or rotates such that a coarse chunk's screen fraction
+// jumps far past the split threshold, the async worker pipeline can take tens
+// of frames to resolve the pop-in.  For the worst offenders we bite the
+// one-frame stutter and split synchronously.  Capped per-frame to bound the
+// stutter.  Triggered when screen_fraction > MULT × split_threshold.
+inline constexpr int   MAX_SYNC_SPLITS_PER_FRAME = 4;
+inline constexpr float SYNC_SPLIT_THRESHOLD_MULT = 2.0f;
 inline constexpr float SUN_ORBIT_SPEED      = 0.6f;
 inline constexpr float CAMERA_SPEED        = 100.0f;  
 
