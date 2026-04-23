@@ -185,6 +185,24 @@ The renderer visualizes a planet using a cube-mapped quadtree LOD system. The ma
 
   End of diagrams.
 
+  **If Mermaid doesn't render in your editor:**
+
+  - SVG fallback: `docs/worker_diagram.svg` (open in VS Code or any browser).
+  - ASCII fallback:
+
+  ```
+  Main Thread
+    |
+    +-- requestSplit() --> [g_urgentQueue / g_jobQueue]
+                            |
+                            +--> Worker Threads (meshWorkerFunc)
+                                   |
+                                   +--> generateMesh(child) -> ParentAggregate
+                                                      when 4 ready -> g_resultQueue
+    Main thread polls -> pollSplitResults() -> validate (g_validSplitParents + ABA)
+                                           -> batch upload (uploadMeshBatched) -> attach children
+  ```
+
   ## Job system — purpose & how it works (concise)
 
   - **Purpose:** Offload CPU mesh generation to worker threads; centralize GPU uploads and keep the main thread responsive.

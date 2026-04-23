@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="520" viewBox="0 0 1100 520">
+  <style>
+    .node { fill:#f7fbff; stroke:#2b2b2b; stroke-width:1.5; rx:6; }
+    .group { fill:#ffffff00; }
+    .label { font:14px/1.1 "Segoe UI", Roboto, Arial, sans-serif; fill:#111; }
+    .small { font:12px/1.1 "Segoe UI", Roboto, Arial, sans-serif; fill:#111; }
+    .arrow { stroke:#2b2b2b; stroke-width:1.6; fill:none; marker-end:url(#a); }
+  </style>
+  <defs>
+    <marker id="a" markerWidth="10" markerHeight="10" refX="10" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#2b2b2b"/>
+    </marker>
+  </defs>
+
+  <!-- Main Thread -->
+  <rect class="node" x="40" y="30" width="220" height="48" rx="6"/>
+  <text class="label" x="150" y="62" text-anchor="middle">Main Thread</text>
+
+  <!-- Job Queues -->
+  <rect x="300" y="10" width="200" height="110" class="group"/>
+  <rect class="node" x="310" y="18" width="180" height="40" rx="6"/>
+  <text class="small" x="400" y="42" text-anchor="middle">g_urgentQueue</text>
+  <rect class="node" x="310" y="66" width="180" height="40" rx="6"/>
+  <text class="small" x="400" y="92" text-anchor="middle">g_jobQueue</text>
+
+  <!-- Workers -->
+  <rect class="node" x="560" y="30" width="220" height="48" rx="6"/>
+  <text class="label" x="670" y="62" text-anchor="middle">Worker Threads\n(meshWorkerFunc)</text>
+
+  <!-- Parent Aggregates -->
+  <rect class="node" x="560" y="150" width="200" height="48" rx="6"/>
+  <text class="small" x="660" y="182" text-anchor="middle">ParentAggregate\n(g_parentAggregates)</text>
+
+  <!-- Result Queue -->
+  <rect class="node" x="830" y="150" width="180" height="48" rx="6"/>
+  <text class="small" x="920" y="182" text-anchor="middle">g_resultQueue</text>
+
+  <!-- Validator -->
+  <rect class="node" x="830" y="250" width="220" height="48" rx="6"/>
+  <text class="small" x="940" y="282" text-anchor="middle">Validate + ABA check\n(pollSplitResults)</text>
+
+  <!-- GPU Copy Pass -->
+  <rect class="node" x="560" y="250" width="200" height="48" rx="6"/>
+  <text class="small" x="660" y="282" text-anchor="middle">GPU Copy Pass\n(uploadMeshBatched)</text>
+
+  <!-- Mesh Pool -->
+  <rect class="node" x="830" y="350" width="220" height="48" rx="6"/>
+  <text class="small" x="940" y="382" text-anchor="middle">Shared Mesh Pool\n(VBO / IBO)</text>
+
+  <!-- Arrows -->
+  <path class="arrow" d="M260,54 L310,40"/>
+  <path class="arrow" d="M260,54 L310,86"/>
+  <path class="arrow" d="M490,54 L560,54"/>
+  <path class="arrow" d="M740,54 L740,150"/>
+  <path class="arrow" d="M660,178 L830,178"/>
+  <path class="arrow" d="M910,198 L910,250"/>
+  <path class="arrow" d="M830,206 L740,270"/>
+  <path class="arrow" d="M660,298 L740,298"/>
+  <path class="arrow" d="M740,298 L830,374"/>
+
+  <!-- Labels for steps -->
+  <text class="small" x="150" y="88" text-anchor="middle">1: requestSplit() enqueue 4 ChildJobs</text>
+  <text class="small" x="560" y="18" text-anchor="middle">2: worker pops highest-priority job</text>
+  <text class="small" x="660" y="130" text-anchor="middle">3: generateMesh(child) & aggregate</text>
+  <text class="small" x="920" y="206" text-anchor="middle">4: push SplitResult</text>
+  <text class="small" x="920" y="320" text-anchor="middle">5: pollSplitResults() validate & upload</text>
+
+</svg>
