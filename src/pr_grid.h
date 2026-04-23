@@ -82,11 +82,11 @@ inline Vec3 gridOffset(const GridCell& cellA, const Vec3& localA,
 inline float gridDistanceSq(const GridCell& cellA, const Vec3& localA,
                             const GridCell& cellB, const Vec3& localB) {
     Vec3 d = gridOffset(cellA, localA, cellB, localB);
-    return d.x * d.x + d.y * d.y + d.z * d.z;
+    return d * d;
 }
 
 // Distance from a grid position to the world origin (for radial altitude)
 inline float gridRadialDistance(const GridCell& cell, const Vec3& local) {
     Vec3 d = gridOffset(cell, local, GRID_CELL_ZERO, {0, 0, 0});
-    return sqrtf(d.x * d.x + d.y * d.y + d.z * d.z);
+    return sqrtf(d * d);
 }

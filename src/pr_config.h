@@ -9,7 +9,7 @@
 #include <cstdint>
 
 inline constexpr int   GRID                 = 32;        // vertices per chunk edge
-inline constexpr int   MAX_LEVEL            = 17;        // deepest quadtree level
+inline constexpr int   MAX_LEVEL            = 10;        // deepest quadtree level
 inline constexpr float PLANET_RADIUS        = 1000000.0f; // metres
 inline constexpr int   TARGET_FPS           = 60;
 
@@ -31,6 +31,9 @@ inline constexpr int   ATMOSPHERE_VIEW_SAMPLES  = 16;            // primary ray 
 inline constexpr int   ATMOSPHERE_LIGHT_SAMPLES = 8;             // secondary (sun) samples
 inline constexpr int   MAX_SPLITS_PER_FRAME = 32;        // max background splits queued
 inline constexpr int   NUM_MESH_WORKERS     = 8;         // background mesh gen threads
+inline constexpr int   MAX_PENDING_CHILD_JOBS_SOFT_CAP = 256; // regular split admission starts throttling
+inline constexpr int   MAX_PENDING_CHILD_JOBS_HARD_CAP = 384; // no new child jobs admitted beyond this
+inline constexpr int   MAX_UPLOAD_PARENTS_PER_FRAME    = 12;  // max completed parent splits uploaded each frame
 
 // ── Fast-motion LOD latency controls ────────────────────────────────────────
 // When the camera motion pushes a chunk's screen fraction far past its split

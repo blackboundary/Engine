@@ -21,7 +21,6 @@
 | `LOD_FINE_BIAS` | 0.8 | Extra threshold at finer levels |
 | `LOD_NEAR_RADIUS` | 300 m | Distance for near-boost activation |
 | `LOD_NEAR_BOOST` | 3.0 | Max near-boost multiplier |
-| `MERGE_HYSTERESIS` | 1.5 | Merge threshold = split / 1.5 |
 | `CELL_EDGE_LENGTH` | 10,000 m | Floating-origin grid cell size |
 | `SPLIT_BUDGET_MS` | 6.0 ms | Max LOD split time per frame |
 | `SPLIT_BUDGET_MIN_MS` | 0.5 ms | Minimum split budget |
@@ -856,7 +855,7 @@ screenFrac  = frac × elevBias × nearBoost × altBoost
 - `nearBoost` — `LOD_NEAR_BOOST = 3.0`, so maximum is `1 + 3.0 = 4.0×` when camera is within `LOD_NEAR_RADIUS = 300 m`
 - `altBoost` — up to `ALT_LOD_MAX_BOOST = 6.0×` for chunks below the camera at altitude > `ALT_LOD_RANGE = 50,000 m`. Only applies when `dot(camDown, camToChunk) > ALT_LOD_DOT_MIN = 0.3` (chunk is roughly below camera). `dotFactor = smoothstep(0.3, 0.9, dot)`.
 - Split threshold: `SPLIT_SCREEN_FRACTION × (1 + LOD_FINE_BIAS × level/MAX_LEVEL)`
-- Merge threshold: split threshold / `MERGE_HYSTERESIS` (1.5)
+- Merge threshold: split threshold 
 
 ### Split Budget
 

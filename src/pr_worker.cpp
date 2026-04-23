@@ -20,87 +20,173 @@
 #include <cassert>
 #include <cstdio>
 #include <queue>
+#include <algorithm>
+#include <unordered_map>
+#include <condition_variable>
 
-// Max-heap on SplitRequest::priority — pop the visually most-important
-// request first.  Ties break to FIFO in practice (heap stability doesn't
-// matter for rendering behaviour).
-struct SplitRequestCmp {
-    bool operator()(const SplitRequest& a, const SplitRequest& b) const {
-        return a.priority < b.priority;
+// Max-heap on ChildJob::priority — pop the visually most-important
+// job first.  Ties break by enqueue order (older first).
+struct ChildJob {
+    uint64_t  requestId;
+    Chunk*    parent;
+    float     u0, v0, u1, v1;
+    int       level;
+    Face      face;
+    int       childIndex;
+    float     priority;
+    uint64_t  enqueueCounter;
+};
+
+struct ChildJobCmp {
+    bool operator()(const ChildJob& a, const ChildJob& b) const {
+        if (a.priority != b.priority) return a.priority < b.priority;
+        return a.enqueueCounter > b.enqueueCounter;
     }
 };
 
-static std::mutex g_requestMutex;
-using SplitRequestHeap = std::priority_queue<SplitRequest, std::vector<SplitRequest>, SplitRequestCmp>;
-// Two priority queues: urgent is drained first.  Urgent carries requests
+struct ParentAggregate {
+    SplitRequest req{};
+    Chunk* children[4]{};
+    uint8_t readyMask = 0;
+};
+
+static std::mutex g_jobMutex;
+using ChildJobHeap = std::priority_queue<ChildJob, std::vector<ChildJob>, ChildJobCmp>;
+// Two priority queues: urgent is drained first.  Urgent carries jobs
 // whose screen fraction is much larger than the split threshold — the
 // camera just exposed a chunk far past where it should have split.  The
 // regular queue carries everything else.  All mesh-gen still happens on
 // worker threads; this is purely a scheduling bias within the async pipeline.
-static SplitRequestHeap g_urgentQueue;
-static SplitRequestHeap g_requestQueue;
+static ChildJobHeap g_urgentQueue;
+static ChildJobHeap g_jobQueue;
+static std::unordered_map<uint64_t, ParentAggregate> g_parentAggregates;
+static std::condition_variable g_jobCv;
+
 static std::mutex g_resultMutex;
 static std::deque<SplitResult> g_resultQueue;
 static std::atomic<bool> g_workerRunning{false};
 static std::vector<std::thread> g_workerThreads;
 std::unordered_set<Chunk*> g_validSplitParents;
 static int g_uploadsThisFrame = 0;
+static std::atomic<int> g_droppedJobs{0};
+static std::atomic<int> g_cancelledParents{0};
+static std::atomic<float> g_avgLatencyMs{0.0f};
+static std::atomic<uint64_t> g_nextRequestId{1};
+static std::atomic<uint64_t> g_enqueueCounter{0};
 
-// Worker thread: dequeue requests, generate CPU meshes, enqueue results.
+static int queuedChildJobsLocked() {
+    return static_cast<int>(g_jobQueue.size() + g_urgentQueue.size());
+}
+
+// Worker thread: dequeue child jobs, generate one child mesh, aggregate into
+// per-parent completion state, and enqueue completed parents.
 // No GPU access — all GPU uploads happen on the main thread.
 static void meshWorkerFunc() {
-    while (g_workerRunning.load()) {
-        SplitRequest req;
-        bool hasWork = false;
+    while (true) {
+        ChildJob job;
         {
-            std::lock_guard<std::mutex> lock(g_requestMutex);
+            std::unique_lock<std::mutex> lock(g_jobMutex);
+            g_jobCv.wait(lock, [] {
+                return !g_workerRunning.load() || !g_urgentQueue.empty() || !g_jobQueue.empty();
+            });
+            if (!g_workerRunning.load() && g_urgentQueue.empty() && g_jobQueue.empty()) break;
             if (!g_urgentQueue.empty()) {
-                req = g_urgentQueue.top();
+                job = g_urgentQueue.top();
                 g_urgentQueue.pop();
-                hasWork = true;
-            } else if (!g_requestQueue.empty()) {
-                req = g_requestQueue.top();
-                g_requestQueue.pop();
-                hasWork = true;
+            } else if (!g_jobQueue.empty()) {
+                job = g_jobQueue.top();
+                g_jobQueue.pop();
+            } else {
+                continue;
             }
         }
-        if (!hasWork) { SDL_Delay(1); continue; }
 
-        float um = (req.u0 + req.u1) * 0.5f;
-        float vm = (req.v0 + req.v1) * 0.5f;
+        Chunk* child = new Chunk{job.u0, job.v0, job.u1, job.v1, job.level + 1, job.face};
+        child->mesh = generateMesh(child);
 
-        SplitResult result;
-        result.parent   = req.parent;
-        result.reqU0    = req.u0;   result.reqV0    = req.v0;
-        result.reqU1    = req.u1;   result.reqV1    = req.v1;
-        result.reqLevel = req.level;
-        result.reqFace  = req.face;
-        result.children[0] = new Chunk{req.u0, req.v0, um,     vm,     req.level+1, req.face};
-        result.children[1] = new Chunk{um,     req.v0, req.u1, vm,     req.level+1, req.face};
-        result.children[2] = new Chunk{req.u0, vm,     um,     req.v1, req.level+1, req.face};
-        result.children[3] = new Chunk{um,     vm,     req.u1, req.v1, req.level+1, req.face};
-
-        for (int i = 0; i < 4; i++)
-            result.children[i]->mesh = generateMesh(result.children[i]);
-
+        SplitResult ready{};
+        bool hasReady = false;
         {
+            std::lock_guard<std::mutex> lock(g_jobMutex);
+            std::unordered_map<uint64_t, ParentAggregate>::iterator const it = g_parentAggregates.find(job.requestId);
+            if (it == g_parentAggregates.end()) {
+                delete child;
+                child = nullptr;
+                g_droppedJobs.fetch_add(1); // drop the job. There is none here.
+                continue;
+            }
+
+            ParentAggregate& agg = it->second; // get the aggregating Parent
+            uint8_t const bit = static_cast<uint8_t>(1u << job.childIndex);
+            if ((agg.readyMask & bit) != 0) {
+                delete child;
+                child = nullptr;
+                g_droppedJobs.fetch_add(1);
+                continue;
+            }
+
+            // TRY TO UNDERTAND THIS LATER !
+
+            agg.children[job.childIndex] = child;
+            agg.readyMask = static_cast<uint8_t>(agg.readyMask | bit);
+            if (agg.readyMask == 0x0F) {
+                ready.parent      = agg.req.parent;
+                ready.requestId   = agg.req.requestId;
+                ready.reqU0       = agg.req.u0;
+                ready.reqV0       = agg.req.v0;
+                ready.reqU1       = agg.req.u1;
+                ready.reqV1       = agg.req.v1;
+                ready.reqLevel    = agg.req.level;
+                ready.reqFace     = agg.req.face;
+                ready.enqueueCounter = agg.req.enqueueCounter;
+                for (int i = 0; i < 4; i++) ready.children[i] = agg.children[i];
+                g_parentAggregates.erase(it);
+                hasReady = true;
+            }
+        }
+
+        if (hasReady) {
+            const uint64_t now = SDL_GetPerformanceCounter();
+            const uint64_t freq = SDL_GetPerformanceFrequency();
+            float latencyMs = 0.0f;
+            if (freq > 0 && now >= ready.enqueueCounter) {
+                latencyMs = static_cast<float>((now - ready.enqueueCounter) * 1000.0 / static_cast<double>(freq));
+            }
+            float prev = g_avgLatencyMs.load();
+            g_avgLatencyMs.store(prev * 0.9f + latencyMs * 0.1f);
+            
             std::lock_guard<std::mutex> lock(g_resultMutex);
-            g_resultQueue.push_back(result);
+            g_resultQueue.push_back(ready);
         }
     }
 }
 
 void startMeshWorker() {
     g_workerRunning.store(true);
+    g_droppedJobs.store(0);
+    g_cancelledParents.store(0);
+    g_avgLatencyMs.store(0.0f);
     for (int i = 0; i < NUM_MESH_WORKERS; i++)
         g_workerThreads.emplace_back(meshWorkerFunc);
 }
 
 void stopMeshWorker() {
     g_workerRunning.store(false);
+    g_jobCv.notify_all();
     for (auto& t : g_workerThreads)
         if (t.joinable()) t.join();
     g_workerThreads.clear();
+    {
+        std::lock_guard<std::mutex> lock(g_jobMutex);
+        while (!g_urgentQueue.empty()) g_urgentQueue.pop();
+        while (!g_jobQueue.empty()) g_jobQueue.pop();
+        for (auto& kv : g_parentAggregates) {
+            for (int i = 0; i < 4; i++) {
+                if (kv.second.children[i]) delete kv.second.children[i];
+            }
+        }
+        g_parentAggregates.clear();
+    }
 }
 
 // Enqueue a background split for chunk c.  `priority` is typically the
@@ -108,15 +194,43 @@ void stopMeshWorker() {
 // each queue.  `urgent=true` routes to the express-lane queue that workers
 // drain ahead of the regular queue.
 // Asserts: c must not already be pending, and must be a leaf.
-void requestSplit(Chunk* c, float priority, bool urgent) {
+bool requestSplit(Chunk* c, float priority, bool urgent) {
     assert(g_validSplitParents.find(c) == g_validSplitParents.end());
     assert(c->isLeaf);
+    const int queued = workerRequestQueueSize();
+    if (queued >= MAX_PENDING_CHILD_JOBS_HARD_CAP) return false;
+    if (!urgent && queued >= MAX_PENDING_CHILD_JOBS_SOFT_CAP) return false;
+
+    const uint64_t requestId = g_nextRequestId.fetch_add(1);
+    const uint64_t nowCounter = SDL_GetPerformanceCounter();
+    SplitRequest req{c, requestId, c->u0, c->v0, c->u1, c->v1, c->level, c->face, priority, nowCounter};
+
+    float um = (c->u0 + c->u1) * 0.5f;
+    float vm = (c->v0 + c->v1) * 0.5f;
+    ChildJob jobs[4] = {
+        {requestId, c, c->u0, c->v0, um, vm, c->level, c->face, 0, priority, g_enqueueCounter.fetch_add(1)},
+        {requestId, c, um, c->v0, c->u1, vm, c->level, c->face, 1, priority, g_enqueueCounter.fetch_add(1)},
+        {requestId, c, c->u0, vm, um, c->v1, c->level, c->face, 2, priority, g_enqueueCounter.fetch_add(1)},
+        {requestId, c, um, vm, c->u1, c->v1, c->level, c->face, 3, priority, g_enqueueCounter.fetch_add(1)}
+    };
+
+    std::lock_guard<std::mutex> lock(g_jobMutex);
+    const int current = queuedChildJobsLocked();
+    if (current + 4 > MAX_PENDING_CHILD_JOBS_HARD_CAP) return false;
+    if (!urgent && current + 4 > MAX_PENDING_CHILD_JOBS_SOFT_CAP) return false;
+
     c->pendingSplit = true;
     g_validSplitParents.insert(c);
-    SplitRequest req{c, c->u0, c->v0, c->u1, c->v1, c->level, c->face, priority};
-    std::lock_guard<std::mutex> lock(g_requestMutex);
-    if (urgent) g_urgentQueue.push(req);
-    else        g_requestQueue.push(req);
+    ParentAggregate agg;
+    agg.req = req;
+    g_parentAggregates.emplace(requestId, agg);
+    if (urgent) {
+        for (int i = 0; i < 4; i++) g_urgentQueue.push(jobs[i]);
+    } else {
+        for (int i = 0; i < 4; i++) g_jobQueue.push(jobs[i]);
+    }
+    g_jobCv.notify_all();
+    return true;
 }
 
 // Drain result queue, validate parents, batch-upload meshes in one copy pass.
@@ -127,7 +241,11 @@ void pollSplitResults() {
     std::deque<SplitResult> results;
     {
         std::lock_guard<std::mutex> lock(g_resultMutex);
-        results.swap(g_resultQueue);
+        const int n = std::min<int>(MAX_UPLOAD_PARENTS_PER_FRAME, static_cast<int>(g_resultQueue.size()));
+        for (int i = 0; i < n; i++) {
+            results.push_back(g_resultQueue.front());
+            g_resultQueue.pop_front();
+        }
     }
     if (results.empty()) return;
 
@@ -138,7 +256,11 @@ void pollSplitResults() {
     for (auto& result : results) {
         auto it = g_validSplitParents.find(result.parent);
         if (it == g_validSplitParents.end()) {
-            for (int i = 0; i < 4; i++) delete result.children[i];
+            for (int i = 0; i < 4; i++){
+                delete result.children[i];
+                result.children[i] = nullptr;  
+            } 
+            g_cancelledParents.fetch_add(1);
             continue;
         }
         // Validity-set membership is not sufficient: the parent's address
@@ -166,6 +288,7 @@ void pollSplitResults() {
                     std::fprintf(stderr, "[split-aba] print cap reached; suppressing further reports\n");
             }
             for (int i = 0; i < 4; i++) delete result.children[i];
+            g_cancelledParents.fetch_add(1);
             continue;
         }
         assert(p->isLeaf);
@@ -210,15 +333,29 @@ void pollSplitResults() {
 WorkerStats workerGetStats() {
     WorkerStats s;
     {
-        std::lock_guard<std::mutex> lock(g_requestMutex);
-        s.pendingRequests = static_cast<int>(g_requestQueue.size() + g_urgentQueue.size());
+        std::lock_guard<std::mutex> lock(g_jobMutex);
+        s.pendingChildJobs   = queuedChildJobsLocked();
+        s.pendingRequests    = s.pendingChildJobs;
+        s.pendingParents     = static_cast<int>(g_parentAggregates.size());
+        int partial = 0;
+        for (const auto& kv : g_parentAggregates) {
+            uint8_t mask = kv.second.readyMask;
+            if (mask != 0 && mask != 0x0F) partial++;
+        }
+        s.aggregatingParents = partial;
     }
-    { std::lock_guard<std::mutex> lock(g_resultMutex);  s.readyResults    = static_cast<int>(g_resultQueue.size()); }
-    s.uploadsThisFrame = g_uploadsThisFrame;
+    {
+        std::lock_guard<std::mutex> lock(g_resultMutex);
+        s.readyResults = static_cast<int>(g_resultQueue.size());
+    }
+    s.uploadsThisFrame  = g_uploadsThisFrame;
+    s.droppedJobs       = g_droppedJobs.load();
+    s.cancelledParents  = g_cancelledParents.load();
+    s.avgJobLatencyMs   = g_avgLatencyMs.load();
     return s;
 }
 
 int workerRequestQueueSize() {
-    std::lock_guard<std::mutex> lock(g_requestMutex);
-    return static_cast<int>(g_requestQueue.size() + g_urgentQueue.size());
+    std::lock_guard<std::mutex> lock(g_jobMutex);
+    return queuedChildJobsLocked();
 }

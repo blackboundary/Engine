@@ -416,10 +416,14 @@ int main(int, char**)
             std::printf("  submit:  %5.2f ms  (GPU submit)\n",         g_frameStats.timeSubmitMs);
             std::printf("  upload:  %5.2f ms  (mesh uploads)\n",       g_frameStats.timeUploadMs);
             std::printf("  total:   %5.2f ms / %.1f ms budget\n",      total, budget);
+            std::printf("  worker:  jobs=%d parents=%d agg=%d ready=%d up=%d drop=%d cancel=%d lat=%.2f ms\n",
+                wStats.pendingChildJobs, wStats.pendingParents, wStats.aggregatingParents,
+                wStats.readyResults, wStats.uploadsThisFrame, wStats.droppedJobs,
+                wStats.cancelledParents, wStats.avgJobLatencyMs);
             std::printf("=======================\n");
 
             // LOD convergence state
-            int lodBacklog = wStats.pendingRequests + wStats.readyResults;
+            int lodBacklog = wStats.pendingChildJobs + wStats.readyResults;
             char lodStr[16];
             if (lodBacklog > 0) {
                 std::snprintf(lodStr, sizeof(lodStr), "~%d", lodBacklog);
@@ -432,9 +436,10 @@ int main(int, char**)
             float util = meshPoolUtilization();
             const char* poolWarn = util > 0.95f ? "!CRIT" : util > 0.80f ? "!WARN" : "";
             std::snprintf(titleBuf, sizeof(titleBuf),
-                "Planet%s | LOD %s | %.1f ms | %d FPS | %d draws | %d tris | lvl %d/%d | alt %.1f | pool:%d%%%s",
+                "Planet%s | LOD %s J%d P%d | %.1f ms | %d FPS | %d draws | %d tris | lvl %d/%d | alt %.1f | pool:%d%%%s",
                 g_cam.debugCamera ? " [DEBUG]" : "",
                 lodStr,
+                wStats.pendingChildJobs, wStats.pendingParents,
                 titleAvgMs, static_cast<int>(1000.0 / titleAvgMs),
                 g_frameStats.drawCalls, g_frameStats.triCount, g_frameStats.maxLOD, MAX_LEVEL, ctx.cameraAltitude,
                 static_cast<int>(util * 100.0f + 0.5f), poolWarn);

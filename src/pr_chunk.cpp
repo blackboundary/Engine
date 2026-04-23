@@ -36,20 +36,18 @@
 extern Vec3 planetCenter;
 
 // ── LOD constants ─────────────────────────────────────────────────────────────
-const float SPLIT_SCREEN_FRACTION = 0.95f;     // base screen-fraction trigger
 const float LOD_FINE_BIAS         = 0.8f;      // threshold += this × level/MAX_LEVEL
-const float LOD_NEAR_RADIUS       = 30000.0f;    // distance for near-boost activation
+const float LOD_NEAR_RADIUS       = 10000.0f;    // distance for near-boost activation
 const float LOD_NEAR_BOOST        = 3.0f;      // max multiplier when very close
-const float MERGE_HYSTERESIS      = 1.5f;      // merge = split / MERGE_HYSTERESIS
-const float LOD_ELEV_BIAS         = 0.8f;      // max bonus fraction for elevated chunks
+const float LOD_ELEV_BIAS         = 1.8f;      // max bonus fraction for elevated chunks
 
 // Altitude-LOD boost: allows max LOD at higher altitudes for chunks below camera.
 // Applies only when the chunk is roughly below the camera (dot product check).
 static const float ALT_LOD_MAX_BOOST = 6.0f;     // max multiplier at full effect
-static const float ALT_LOD_RANGE     = 100000.0f; // altitude at which boost reaches full
-static const float ALT_LOD_DOT_MIN   = 0.3f;     // min cam-down·cam→chunk alignment
+static const float ALT_LOD_RANGE     = 1000.0f; // altitude at which boost reaches full
+static const float ALT_LOD_DOT_MIN   = 0.5f;     // min cam-down·cam→chunk alignment
 static const float ALT_LOD_DOT_FULL  = 0.9f;     // alignment at which boost is at full
-static const float ALT_LOD_MIN_ALT_M = 100.0f;   // camera altitude below which boost is off
+static const float ALT_LOD_MIN_ALT_M = 10000.0f;   // camera altitude below which boost is off
 
 static const float g_tanHalfFov = tanf(45.0f * MATH_PI / 360.0f);  // FOV = 45°
 
@@ -61,6 +59,12 @@ static const float HORIZON_EPS = 1e-4f;
 // ── Split budget (module-local) ──────────────────────────────────────────────
 static int g_splitsThisFrame     = 0;
 static int g_splitsCapThisFrame  = MAX_SPLITS_PER_FRAME;
+static int g_backlogAtFrameStart = 0;
+// Queue-pressure backpressure:
+// - Soft cap: allow only urgent requests once backlog reaches this level.
+// - Hard cap: block all new requests this frame when backlog is extreme.
+static constexpr int SPLIT_BACKLOG_SOFT_CAP = 192;
+static constexpr int SPLIT_BACKLOG_HARD_CAP = 320;
 
 // ── Chunk-frame counter (module-local) ───────────────────────────────────────
 // Incremented once per updatePlanet() call.  Used to detect stale per-frame
@@ -357,86 +361,38 @@ static float chunkScreenFraction(Chunk* c, const FrameContext& ctx) {
     float frac = (chunkRadius / dist) / g_tanHalfFov;
     float centerRadial = gridRadialDistance(c->gridCell, c->localCenter);
     float centerElev = centerRadial - PLANET_RADIUS;
-    float elevBias  = 1.0f + LOD_ELEV_BIAS  * smoothstep(0.0f, g_terrain.maxHeight, centerElev);
-    float nearBoost = 1.0f + LOD_NEAR_BOOST * smoothstep(LOD_NEAR_RADIUS, 0.0f, dist);
+    float elevBias  = 1.0f + smoothstep(0.0f, g_terrain.maxHeight, centerElev);
 
     // Altitude-LOD boost: when camera is high, increase detail for chunks below.
     // Compute "down" direction from camera (toward planet center) and check
     // alignment with the camera→chunk vector.  Only boost chunks roughly below.
     // Uses ctx.cameraAltitude (terrain-aware signed distance above surface).
-    float altBoost = 1.0f;
-    float camAlt = static_cast<float>(ctx.cameraAltitude);
-    if (camAlt > ALT_LOD_MIN_ALT_M && dist > 1.0f) {
-        Vec3 camDown = gridOffset(GRID_CELL_ZERO, planetCenter, ctx.cullCam.cell, ctx.cullCam.pos);
-        float camDownLen = MATH_VEC3_NORM_2(camDown);
-        if (camDownLen > 1.0f) {
-            float invDist = 1.0f / dist;
-            float invDown = 1.0f / camDownLen;
-            float dot = (offset.x * camDown.x + offset.y * camDown.y + offset.z * camDown.z)
-                      * invDist * invDown;
-            if (dot > ALT_LOD_DOT_MIN) {
-                float dotFactor = smoothstep(ALT_LOD_DOT_MIN,   ALT_LOD_DOT_FULL, dot);
-                float altFactor = smoothstep(ALT_LOD_MIN_ALT_M, ALT_LOD_RANGE,    camAlt);
-                altBoost = 1.0f + (ALT_LOD_MAX_BOOST - 1.0f) * altFactor * dotFactor;
-            }
-        }
-    }
+    // float altBoost = 1.0f;
+    // float camAlt = static_cast<float>(ctx.cameraAltitude);
+    // if (camAlt > ALT_LOD_MIN_ALT_M && dist > 1.0f) {
+    //     Vec3 camDown = gridOffset(GRID_CELL_ZERO, planetCenter, ctx.cullCam.cell, ctx.cullCam.pos);
+    //     float camDownLen = MATH_VEC3_NORM_2(camDown);
+    //     if (camDownLen > 1.0f) {
+    //         float invDist = 1.0f / dist;
+    //         float invDown = 1.0f / camDownLen;
+    //         float dot = (offset * camDown) * invDist * invDown;
+    //         if (dot > ALT_LOD_DOT_MIN) {
+    //             float dotFactor = smoothstep(ALT_LOD_DOT_MIN, ALT_LOD_DOT_FULL, dot);
+    //             float altFactor = smoothstep(ALT_LOD_MIN_ALT_M, ALT_LOD_RANGE, camAlt);
+    //             altBoost = 1.0f + (ALT_LOD_MAX_BOOST - 1.0f) * altFactor * dotFactor;
+    //         }
+    //     }
+    // }
 
-    return frac * elevBias * nearBoost * altBoost;
+    return frac * elevBias;
 }
 
 // Level-dependent split threshold: finer levels require larger screen fractions
 static inline float splitThreshold(int level) {
-    return SPLIT_SCREEN_FRACTION * (1.0f + LOD_FINE_BIAS * (float)level / MAX_LEVEL);
-}
-
-bool shouldSplit(Chunk* c, const FrameContext& ctx) {
-    return chunkScreenFraction(c, ctx) > splitThreshold(c->level) && c->level < MAX_LEVEL;
-}
-
-bool shouldMerge(Chunk* c, const FrameContext& ctx) {
-    return chunkScreenFraction(c, ctx) < splitThreshold(c->level) / MERGE_HYSTERESIS || c->level >= MAX_LEVEL;
+    return (1.0f + (float)level / MAX_LEVEL);
 }
 
 // ── Tree operations ─────────────────────────────────────────────────────────
-
-// Synchronous split: create 4 children, generate + upload meshes immediately.
-// Returns false if any uploadMesh failed (typically mesh-pool exhaustion under
-// heavy split pressure).  On failure, rolls back exactly like pollSplitResults:
-// frees any mesh slots that did get allocated, deletes all 4 child chunks,
-// and leaves c untouched (still a leaf) so the caller can retry on a later
-// frame.  Mirroring the async rollback is important because sync splits are
-// triggered precisely when the pool is most likely to be saturated — leaving
-// c->isLeaf=false with invalid child slots would produce terrain holes
-// (drawChunk would recurse into children whose !slot.valid early-returns).
-bool split(Chunk* c) {
-    float um = (c->u0 + c->u1) * 0.5f;
-    float vm = (c->v0 + c->v1) * 0.5f;
-    c->children[0] = new Chunk{c->u0, c->v0, um, vm, c->level+1, c->face};
-    c->children[1] = new Chunk{um, c->v0, c->u1, vm, c->level+1, c->face};
-    c->children[2] = new Chunk{c->u0, vm, um, c->v1, c->level+1, c->face};
-    c->children[3] = new Chunk{um, vm, c->u1, c->v1, c->level+1, c->face};
-    bool allOk = true;
-    for (int i = 0; i < 4; i++) {
-        c->children[i]->mesh = generateMesh(c->children[i]);
-        if (!uploadMesh(c->children[i]->mesh)) allOk = false;
-    }
-    if (!allOk) {
-        for (int i = 0; i < 4; i++) {
-            freeMeshSlot(c->children[i]->mesh);
-            delete c->children[i];
-            c->children[i] = nullptr;
-        }
-        return false;
-    }
-    c->isLeaf = false;
-    return true;
-}
-
-static void releaseMeshBuffers(Chunk* c) {
-    if (!c) return;
-    freeMeshSlot(c->mesh);
-}
 
 void freeChunkSubtree(Chunk* c) {
     if (!c) return;
@@ -445,8 +401,12 @@ void freeChunkSubtree(Chunk* c) {
         c->pendingSplit = false;
     }
     if (!c->isLeaf)
-        for (int i = 0; i < 4; i++) { freeChunkSubtree(c->children[i]); c->children[i] = nullptr; }
-    releaseMeshBuffers(c);
+        for (int i = 0; i < 4; i++){
+            freeChunkSubtree(c->children[i]); 
+            c->children[i] = nullptr; 
+        }
+
+    freeMeshSlot(c->mesh);
 
     // Poison before delete: if anything holds a dangling pointer to this chunk
     // and reads it before the allocator reuses the memory, isChunkCorrupt()
@@ -460,12 +420,16 @@ void freeChunkSubtree(Chunk* c) {
     c->v0 = c->v1      = 0.0f;
     c->isLeaf          = true;
     c->pendingSplit    = false;
-    for (int i = 0; i < 4; i++) c->children[i] = nullptr;
+
+    for (int i = 0; i < 4; i++) 
+        c->children[i] = nullptr;
+
     c->mesh.slot.valid = false;
     c->aabbCached      = false;
     c->visibilityFrame = 0;
 
     delete c;
+    c = nullptr;
 }
 
 // Merge: cancel pending background splits, release GPU buffers, free subtree.
@@ -531,13 +495,25 @@ void update(Chunk* c, const FrameContext& ctx) {
     c->visibilityFrame  = g_chunkFrameId;
     const bool visible  = c->cachedVisible;
 
-    // Compute the screen-space fraction once per node and derive both split
-    // and merge decisions from it, rather than calling chunkScreenFraction
-    // twice via shouldSplit() + shouldMerge().
+    // Invisible chunks are intentionally preserved to avoid split/merge churn
+    // at frustum edges.  The only work worth doing here is cancelling obsolete
+    // pending leaf splits so workers don't burn time on unseen results.
+    if (!visible) {
+        if (c->isLeaf) {
+            if (c->pendingSplit) 
+                merge(c);
+            return;
+        }
+        return;  // keep non-leaf subtree intact while out of view
+    }
+
+    // Compute the screen-space fraction once per visible node and derive both
+    // split and merge decisions from it, rather than calling
+    // chunkScreenFraction twice via shouldSplit() + shouldMerge().
     const float frac        = chunkScreenFraction(c, ctx);
     const float splitThresh = splitThreshold(c->level);
     const bool  doSplit     = frac > splitThresh && c->level < MAX_LEVEL;
-    const bool  doMerge     = frac < splitThresh / MERGE_HYSTERESIS || c->level >= MAX_LEVEL;
+    const bool  doMerge     = frac < splitThresh || c->level >= MAX_LEVEL;
 
     if (doSplit && visible) {
         if (c->isLeaf && !c->pendingSplit) {
@@ -549,13 +525,18 @@ void update(Chunk* c, const FrameContext& ctx) {
             // are serviced ahead of any deep backlog of mid-priority
             // regular requests.  Mesh-gen remains on worker threads.
             const bool urgent = (frac > URGENT_SPLIT_THRESHOLD_MULT * splitThresh);
-            requestSplit(c, frac, urgent);
-            g_splitsThisFrame++;
+            const int effectiveBacklog = g_backlogAtFrameStart + g_splitsThisFrame;
+            if (effectiveBacklog >= SPLIT_BACKLOG_HARD_CAP) return;
+            if (!urgent && effectiveBacklog >= SPLIT_BACKLOG_SOFT_CAP) return;
+            if (requestSplit(c, frac, urgent)) {
+                g_splitsThisFrame++;
+            }
         }
         if (!c->isLeaf) {
             int order[4];
             sortChildrenByDistance(c->children, order, ctx);
-            for (int i = 0; i < 4; i++) update(c->children[order[i]], ctx);
+            for (int i = 0; i < 4; i++) 
+                update(c->children[order[i]], ctx);
         }
     } else if (c->isLeaf) {
         // Cancel an obsolete pending split the moment we notice the
@@ -566,11 +547,9 @@ void update(Chunk* c, const FrameContext& ctx) {
         // a pending leaf is the cheap cancel path — it erases from
         // g_validSplitParents and clears pendingSplit without touching
         // children (there are none).
-        if (c->pendingSplit && (!visible || doMerge)) merge(c);
+        if (c->pendingSplit && doMerge) merge(c);
     } else if (doMerge) {
         merge(c);
-    } else if (!visible) {
-        // Chunk not visible — preserve subtree (don't merge, don't recurse)
     } else {
         int order[4];
         sortChildrenByDistance(c->children, order, ctx);
@@ -598,17 +577,15 @@ void updatePlanet(const FrameContext& ctx) {
     g_chunkFrameId++;
     if (g_chunkFrameId == 0) g_chunkFrameId = 1;
 
-    // Flat per-frame split cap.  The previous formula scaled the cap
-    // down as the worker queue grew (cap = max(4, MAX - q/8)), on the
-    // theory that a deep queue meant the worker was the bottleneck and
-    // we should stop enqueueing.  In practice this created a feedback
-    // loop: during fast camera motion the queue spikes to a few hundred,
-    // cap collapses to the floor (4), and LOD visibly trails the camera
-    // for tens of frames.  The request queue is already bounded per
-    // frame by "only request on visible leaves that crossed threshold
-    // this frame" (a finite set), and the worker queue drains on its
-    // own at NUM_MESH_WORKERS-parallel throughput.  Use the flat cap.
-    g_splitsCapThisFrame = MAX_SPLITS_PER_FRAME;
+    // Snapshot backlog once per frame and derive an enqueue budget from it.
+    // This keeps request production near worker throughput so
+    // pendingRequests does not become the bottleneck.
+    g_backlogAtFrameStart = workerRequestQueueSize();
+    int headroom = SPLIT_BACKLOG_SOFT_CAP - g_backlogAtFrameStart;
+    if (headroom < 0) headroom = 0;
+    g_splitsCapThisFrame = std::min(MAX_SPLITS_PER_FRAME, headroom);
     g_splitsThisFrame    = 0;
-    for (auto r : roots) update(r, ctx);
+
+    for (auto r : roots)
+        update(r, ctx);
 }

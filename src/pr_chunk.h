@@ -78,7 +78,6 @@ extern const float SPLIT_SCREEN_FRACTION;  // base screen-fraction threshold for
 extern const float LOD_FINE_BIAS;          // extra threshold at finer levels
 extern const float LOD_NEAR_RADIUS;        // distance within which near-boost activates
 extern const float LOD_NEAR_BOOST;         // max multiplier for near-camera chunks
-extern const float MERGE_HYSTERESIS;       // merge threshold = split threshold / this
 
 // ── Planet roots ─────────────────────────────────────────────────────────────
 extern std::vector<Chunk*> roots;   // 6 root chunks (one per cube face)
@@ -95,12 +94,7 @@ SphereBound chunkSphereBound(Chunk* c, const AABB* box = nullptr);
 // Visibility (SAT frustum culling)
 bool isChunkVisible(Chunk* c, const AABB& box, const FrameContext& ctx);
 
-// LOD decisions
-bool shouldSplit(Chunk* c, const FrameContext& ctx);
-bool shouldMerge(Chunk* c, const FrameContext& ctx);
-
 // Tree operations
-bool split(Chunk* c);                  // synchronous split + immediate upload; returns false on upload failure (pool exhausted) — caller must treat c as still a leaf
 void merge(Chunk* c);                  // collapse children, release GPU buffers
 void update(Chunk* c, const FrameContext& ctx);  // recursive LOD update
 void freeChunkSubtree(Chunk* c);       // recursive free (cancels pending, deletes)

@@ -22,21 +22,21 @@
 #include <vector>
 #include <thread>
 #include <unordered_set>
+#include <cstdint>
 
 struct Chunk;
 
 // ── Request / Result types ───────────────────────────────────────────────────
 
-// Data needed to generate 4 child meshes (copied from parent chunk).
-// `priority` is the chunk's screen fraction at enqueue time; the worker
-// queue is a max-heap on this value, so visually-important pop-ins are
-// serviced ahead of stale fine-level work from earlier frames.
+// Parent split request snapshot.  Workers fan this out into four child jobs.
 struct SplitRequest {
-    Chunk* parent;
-    float  u0, v0, u1, v1;
-    int    level;
-    Face   face;
-    float  priority;
+    Chunk*    parent;
+    uint64_t  requestId;
+    float     u0, v0, u1, v1;
+    int       level;
+    Face      face;
+    float     priority;
+    uint64_t  enqueueCounter;
 };
 
 // Completed split: parent pointer + 4 new child chunks with CPU-side meshes.
@@ -48,11 +48,13 @@ struct SplitRequest {
 // children for.  Attaching the mismatched children would place coarse meshes
 // at the wrong spot on the planet.
 struct SplitResult {
-    Chunk* parent;
+    Chunk*   parent;
+    uint64_t requestId;
     Chunk* children[4];
     float  reqU0, reqV0, reqU1, reqV1;
     int    reqLevel;
     Face   reqFace;
+    uint64_t enqueueCounter;
 };
 
 // Validity set: tracks parents with pending splits.
@@ -62,9 +64,15 @@ extern std::unordered_set<Chunk*> g_validSplitParents;
 
 // ── Worker diagnostics ───────────────────────────────────────────────────────
 struct WorkerStats {
-    int pendingRequests;   // current request queue depth
-    int readyResults;      // current result queue depth
-    int uploadsThisFrame;  // meshes uploaded in last pollSplitResults call
+    int pendingRequests;      // compatibility alias (same as pendingChildJobs)
+    int pendingChildJobs;     // current worker child-job queue depth
+    int pendingParents;       // parents currently in-flight in aggregator
+    int aggregatingParents;   // parents with partial child completion (1..3/4)
+    int readyResults;         // current completed-parent queue depth
+    int uploadsThisFrame;     // meshes uploaded in last pollSplitResults call
+    int droppedJobs;          // child jobs dropped as stale/cancelled
+    int cancelledParents;     // completed parents discarded as invalid
+    float avgJobLatencyMs;    // EWMA from enqueue to completed-parent readiness
 };
 
 // Returns a snapshot of current worker queue depths (thread-safe).
@@ -76,5 +84,5 @@ int workerRequestQueueSize();
 // ── Functions ────────────────────────────────────────────────────────────────
 void startMeshWorker();     // launch NUM_MESH_WORKERS threads
 void stopMeshWorker();      // signal stop + join all threads
-void requestSplit(Chunk* c, float priority, bool urgent);// enqueue a background split for chunk c
+bool requestSplit(Chunk* c, float priority, bool urgent);// enqueue a background split for chunk c
 void pollSplitResults();    // called after render — batch upload completed meshes
