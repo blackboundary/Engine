@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="340" viewBox="0 0 760 340">
+  <rect x="20" y="20" width="140" height="44" fill="#e8f1ff" stroke="#333" rx="6"/>
+  <text x="90" y="48" text-anchor="middle" font-size="12" fill="#111">Main Thread</text>
+
+  <rect x="200" y="10" width="140" height="28" fill="#ffffff" stroke="#333" rx="6"/>
+  <text x="270" y="29" text-anchor="middle" font-size="11" fill="#111">g_urgentQueue</text>
+  <rect x="200" y="46" width="140" height="28" fill="#ffffff" stroke="#333" rx="6"/>
+  <text x="270" y="65" text-anchor="middle" font-size="11" fill="#111">g_jobQueue</text>
+
+  <rect x="380" y="20" width="160" height="44" fill="#e8f1ff" stroke="#333" rx="6"/>
+  <text x="460" y="48" text-anchor="middle" font-size="12" fill="#111">Worker Threads</text>
+
+  <rect x="380" y="110" width="160" height="44" fill="#e8f1ff" stroke="#333" rx="6"/>
+  <text x="460" y="138" text-anchor="middle" font-size="11" fill="#111">ParentAggregate</text>
+
+  <rect x="580" y="110" width="140" height="44" fill="#e8f1ff" stroke="#333" rx="6"/>
+  <text x="650" y="138" text-anchor="middle" font-size="11" fill="#111">g_resultQueue</text>
+
+  <rect x="380" y="200" width="160" height="44" fill="#e8f1ff" stroke="#333" rx="6"/>
+  <text x="460" y="228" text-anchor="middle" font-size="11" fill="#111">GPU Copy Pass</text>
+
+  <rect x="580" y="200" width="160" height="44" fill="#e8f1ff" stroke="#333" rx="6"/>
+  <text x="660" y="228" text-anchor="middle" font-size="11" fill="#111">Validate (pollSplitResults)</text>
+
+  <rect x="580" y="260" width="160" height="44" fill="#e8f1ff" stroke="#333" rx="6"/>
+  <text x="660" y="288" text-anchor="middle" font-size="11" fill="#111">Mesh Pool</text>
+
+  <!-- simple arrow lines + triangle heads as polygons -->
+  <line x1="160" y1="42" x2="200" y2="42" stroke="#333" stroke-width="1.6" />
+  <polygon points="200,42 194,38 194,46" fill="#333"/>
+
+  <line x1="340" y1="42" x2="380" y2="42" stroke="#333" stroke-width="1.6" />
+  <polygon points="380,42 374,38 374,46" fill="#333"/>
+
+  <line x1="460" y1="64" x2="460" y2="110" stroke="#333" stroke-width="1.6" />
+  <polygon points="460,110 456,104 464,104" fill="#333"/>
+
+  <line x1="540" y1="132" x2="580" y2="132" stroke="#333" stroke-width="1.6" />
+  <polygon points="580,132 574,128 574,136" fill="#333"/>
+
+  <line x1="620" y1="182" x2="620" y2="200" stroke="#333" stroke-width="1.6" />
+  <polygon points="620,200 616,194 624,194" fill="#333"/>
+
+  <line x1="540" y1="220" x2="580" y2="220" stroke="#333" stroke-width="1.6" />
+  <polygon points="580,220 574,216 574,224" fill="#333"/>
+
+  <line x1="540" y1="244" x2="580" y2="282" stroke="#333" stroke-width="1.6" />
+  <polygon points="580,282 574,276 574,288" fill="#333"/>
+</svg>

@@ -187,7 +187,8 @@ The renderer visualizes a planet using a cube-mapped quadtree LOD system. The ma
 
   **If Mermaid doesn't render in your editor:**
 
-  - SVG fallback: `docs/worker_diagram.svg` (open in VS Code or any browser).
+  - Embedded SVG (preferred): ![Worker diagram](docs/worker_diagram_simple.svg)
+  - Original SVG (raw): `docs/worker_diagram.svg` (open in VS Code or any browser)
   - ASCII fallback:
 
   ```
