@@ -28,6 +28,10 @@
 #include "pr_render.h"
 #include "pr_config.h"
 
+#include <imgui/imgui.h>
+#include <imgui/backends/imgui_impl_sdl3.h>
+#include <imgui/backends/imgui_impl_sdlgpu3.h>
+
 #include <SDL3/SDL.h>
 #include <cstdio>
 #include <cstring>
@@ -133,6 +137,39 @@ int main(int, char**)
         if (!g_gpu.depthTexture) std::fprintf(stderr, "Failed to create depth texture: %s\n", SDL_GetError());
     }
 
+    // ImGui stuff
+    float main_scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    (void)io;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+
+    // Setup Dear ImGui style
+    ImGui::StyleColorsDark();
+
+    // Setup scaling
+    ImGuiStyle& style = ImGui::GetStyle();
+    style.ScaleAllSizes(main_scale);
+    style.FontScaleDpi = main_scale;
+
+    // Setup Platform/Renderer backends
+    ImGui_ImplSDL3_InitForSDLGPU(window);
+    ImGui_ImplSDLGPU3_InitInfo init_info = {};
+    {
+        init_info.Device = g_gpu.device;
+        init_info.ColorTargetFormat = swapFormat;
+        init_info.MSAASamples = SDL_GPU_SAMPLECOUNT_1;
+        init_info.SwapchainComposition = SDL_GPU_SWAPCHAINCOMPOSITION_SDR;
+        init_info.PresentMode = SDL_GPU_PRESENTMODE_VSYNC;
+    }
+    ImGui_ImplSDLGPU3_Init(&init_info);
+
+    bool show_demo_window = true;
+    bool show_another_window = false;
+    ImVec4 clear_color = ImVec4(0.45f, 0.55f, 0.60f, 1.00f);
+
     initPlanet();
     initPlayer();
     initCamera();
@@ -210,6 +247,7 @@ int main(int, char**)
         SDL_Event e;
         while (SDL_PollEvent(&e))
         {
+            ImGui_ImplSDL3_ProcessEvent(&e);
             if (e.type == SDL_EVENT_QUIT) running = false;
             if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat)
             {
@@ -275,6 +313,48 @@ int main(int, char**)
                 else if (e.key.key == SDLK_E)     keyE = false;
             }
         }
+
+        // Start the Dear ImGui frame
+        ImGui_ImplSDLGPU3_NewFrame();
+        ImGui_ImplSDL3_NewFrame();
+        ImGui::NewFrame();
+
+        if (show_demo_window)
+            ImGui::ShowDemoWindow(&show_demo_window);
+            
+        {
+            static float f = 0.0f;
+            static int counter = 0;
+            ImGui::Begin("Hello, World !"); 
+            
+            ImGui::Text("This is same useful text.");
+            ImGui::Checkbox("Demo window", &show_demo_window); 
+            ImGui::Checkbox("Another Window", &show_another_window);
+
+            ImGui::SliderFloat("float", &f, 0.0f, 1.0f);
+            ImGui::ColorEdit3("clear color", (float*)&clear_color);
+
+            if (ImGui::Button("Button"))
+                counter++;
+            
+            ImGui::SameLine();
+            ImGui::Text("counter = %d", counter);
+
+            ImGui::Text("Application average %.3f ms/frame (%.1f FPS)", 1000.0f / io.Framerate, io.Framerate);
+            ImGui::End();
+        }
+
+        if (show_another_window){
+            ImGui::Begin("Another Window", &show_another_window);
+            ImGui::Text("Hello from another window !");
+            if (ImGui::Button("Close Me"))
+                show_another_window = false;
+            ImGui::End();
+        }
+
+        ImGui::EndFrame();
+        ImGui::Render();
+        ImDrawData* draw_data = ImGui::GetDrawData();
 
         // Roll
         if (keyQ || keyE) {
@@ -360,6 +440,8 @@ int main(int, char**)
         { std::fprintf(stderr, "SDL_AcquireGPUSwapchainTexture failed: %s\n", SDL_GetError()); SDL_CancelGPUCommandBuffer(cmd); break; }
         if (!swap) { SDL_SubmitGPUCommandBuffer(cmd); continue; }
 
+        ImGui_ImplSDLGPU3_PrepareDrawData(draw_data, cmd);
+
         SDL_GPUColorTargetInfo colorTarget{};
         colorTarget.texture = swap;
         // Deep-space black — the sky pass (drawSky) paints atmosphere on top
@@ -393,6 +475,8 @@ int main(int, char**)
             // terrain didn't cover (depth compare GREATER_OR_EQUAL with z=0).
             drawSky(pass, cmd, aspect, ctx);
         }
+
+        ImGui_ImplSDLGPU3_RenderDrawData(draw_data, cmd, pass);
 
         SDL_EndGPURenderPass(pass);
 
@@ -525,6 +609,12 @@ int main(int, char**)
         updateDepthTextureUponWindowResize(&g_gpu.depthTexture, g_gpu.device, windowSizeChanged);
         if (!g_gpu.depthTexture) { std::fprintf(stderr, "Depth texture lost after resize: %s\n", SDL_GetError()); break; }
     }
+    
+    SDL_WaitForGPUIdle(g_gpu.device);
+
+    ImGui_ImplSDL3_Shutdown();
+    ImGui_ImplSDLGPU3_Shutdown();
+    ImGui::DestroyContext();
 
     stopMeshWorker();
     destroyRender();
